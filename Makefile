@@ -45,7 +45,7 @@ lint: env
 ## Secret scan of the full git history and the working tree (gitleaks in Docker).
 secrets:
 	docker run --rm -v "$(CURDIR):/repo" $(GITLEAKS_IMAGE) git /repo --redact --no-banner
-	docker run --rm -v "$(CURDIR):/repo" $(GITLEAKS_IMAGE) dir /repo --redact --no-banner
+	docker run --rm -v "$(CURDIR):/repo" $(GITLEAKS_IMAGE) dir /repo --redact --no-banner --config /repo/infra/gitleaks-worktree.toml
 
 ci: lint test secrets
 

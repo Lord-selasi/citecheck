@@ -1,0 +1,15 @@
+# Working-tree scan only (`make secrets`, second step): default rules, plus paths that are
+# intentionally untracked local files. The git-history scan uses the default rules with NO
+# allowlist, so a committed .env is always caught.
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Untracked local-only files (ignored by git)"
+paths = [
+  '''(^|/)\.env$''',
+  '''(^|/)node_modules/''',
+  '''(^|/)\.venv/''',
+  '''^(/repo/)?data/''',
+  '''(^|/)\.(mypy|ruff|pytest)_cache/''',
+]

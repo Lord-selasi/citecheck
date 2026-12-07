@@ -22,7 +22,7 @@ proposals awaiting the owner's OK.
 ## Implementation decisions (M0)
 - 2026-12-06 — All Make targets run through Docker Compose (`-p citecheck`, `infra/docker-compose.yml`); GNU Make 3.81 compatible because macOS ships it.
 - 2026-12-06 — `make dev` creates `.env` from `.env.example` with random hex local passwords (`infra/local/init-env.sh`); never overwrites an existing `.env`.
-- 2026-12-06 — Secret scan: `zricethezav/gitleaks:v8.30.1` over git history and working tree; `.gitleaks.toml` allowlists only untracked local paths (`.env`, `data/`, caches).
+- 2026-12-06 — Secret scan: `zricethezav/gitleaks:v8.30.1` over git history and working tree; `infra/gitleaks-worktree.toml` allowlists only untracked local paths (`.env`, `data/`, caches) for the working-tree scan; the git-history scan uses default rules with no allowlist, so a committed `.env` is always caught.
 - 2026-12-06 — Targets not yet built (`ingest`, `eval`, `e2e`, `deploy`) exit 1 with the milestone that adds them, so nobody mistakes them for passing.
 - 2026-12-06 — Image pins (all ≥ 2 weeks old at pin time unless noted): `python:3.12.16-slim-bookworm`, `ghcr.io/astral-sh/uv:0.13.9`, `pgvector/pgvector:0.8.7-pg16` (pgvector 0.8.7), `redis:7.4.12-alpine`, `caddy:2.11.9-alpine`, `quay.io/keycloak/keycloak:26.8.2`. Python image 3.12.16 is 12 days old; acceptable for a CPython patch release, revisit at M5 scan.
 - 2026-12-06 — Python lock files pinned with `[tool.uv] exclude-newer = 2026-11-22` (no package younger than ~2 weeks). Exact versions live in `backend/uv.lock` and `models-svc/uv.lock`.
@@ -61,3 +61,4 @@ proposals awaiting the owner's OK.
 - 2026-12-06 — Storage tests use botocore's Stubber (part of boto3), not moto, so no new dependency.
 - 2026-12-06 — Audit chain canonical form: JSON with sorted keys, no whitespace, UTF-8, `allow_nan=False`; UUIDs as strings; `created_at` as UTC ISO-8601 with microseconds (set by the app, matching timestamptz precision); genesis `prev_hash` = 64 zeros. Floats are refused in `detail` because their text form can change through jsonb.
 - 2026-12-06 — Chain lock: `pg_advisory_xact_lock(hashtextextended('audit_chain:' || tenant_id, 0))`; the tenant comes from the session context, never an argument, so an event cannot be written into another tenant's chain. A rolled-back event leaves no gap (tested).
+- 2026-12-06 — CI: GitHub Actions runs the same `make lint`, `make test`, `make secrets` on ubuntu-24.04 with Docker Compose; `actions/checkout` pinned by commit SHA (v4.3.1), `persist-credentials: false`, read-only token, full history for the secret scan. `make ci` runs the same locally.
