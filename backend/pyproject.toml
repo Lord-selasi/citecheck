@@ -21,6 +21,9 @@ dependencies = [
   "tenacity>=9.0",
   "orjson>=3.10",
   "cryptography>=44",
+  # Exact pin, reviewed 2026-12-07 (docs/DECISIONS.md): PyPI trusted-publisher attestation,
+  # not yanked, >= 2 weeks old. Bump only after the same review.
+  "litellm==1.108.15",
 ]
 
 [dependency-groups]
