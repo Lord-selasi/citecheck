@@ -70,19 +70,86 @@ class World:
     shared_document_id: uuid.UUID
     shared_version_id: uuid.UUID
     shared_chunk_id: uuid.UUID
+    draft_chunk_id: uuid.UUID
+    shared_draft_chunk_id: uuid.UUID
     query_id: uuid.UUID
     query_created_at: datetime
     feedback_id: uuid.UUID
 
 
+class AuditSeq:
+    """Raw test audit rows need a gap-free seq per tenant."""
+
+    def __init__(self) -> None:
+        self.value = 0
+
+    def next(self) -> int:
+        self.value += 1
+        return self.value
+
+
+async def audit_row(
+    conn: asyncpg.Connection,
+    tenant_id: uuid.UUID,
+    seq: AuditSeq,
+    action: str,
+    target_type: str | None = None,
+    target_id: str | None = None,
+) -> None:
+    # Hash values are placeholders; chain validity is tested separately (test_audit_chain*).
+    await conn.execute(
+        """INSERT INTO audit.audit_event (id, tenant_id, seq, action, target_type, target_id,
+             created_at, prev_hash, hash) VALUES ($1, $2, $3, $4, $5, $6, now(), $7, $7)""",
+        uuid7(),
+        tenant_id,
+        seq.next(),
+        action,
+        target_type,
+        target_id,
+        FAKE_HASH,
+    )
+
+
+async def publish_version(
+    conn: asyncpg.Connection,
+    tenant_id: uuid.UUID,
+    seq: AuditSeq,
+    version_id: uuid.UUID,
+    user_id: uuid.UUID,
+    chunk_ids: list[uuid.UUID],
+) -> uuid.UUID:
+    """The decision path (owner decision 3): approval + audit + bound decision + update.
+
+    Caller is inside a transaction with app.tenant_id, app.user_id = user_id and
+    app.include_unpublished = 'on' (plus app.platform_admin for shared documents)."""
+    approval_id = uuid7()
+    await conn.execute(
+        """INSERT INTO content.approval (id, version_id, stage, decided_by, decision)
+           VALUES ($1, $2, 'publish', $3, 'publish')""",
+        approval_id,
+        version_id,
+        user_id,
+    )
+    await audit_row(conn, tenant_id, seq, "publish", "approval", str(approval_id))
+    await conn.execute("SELECT set_config('app.decision_id', $1, true)", str(approval_id))
+    await conn.execute(
+        "UPDATE content.chunk SET status = 'published' WHERE id = ANY($1::uuid[])", chunk_ids
+    )
+    await conn.execute("SELECT set_config('app.decision_id', '', true)")
+    return approval_id
+
+
 async def _document_tree(
     conn: asyncpg.Connection,
     tenant_id: uuid.UUID | None,
+    audit_tenant: uuid.UUID,
+    seq: AuditSeq,
     user_id: uuid.UUID,
     short_title: str,
-    chunk_status: str,
-) -> tuple[uuid.UUID, uuid.UUID, uuid.UUID]:
-    doc_id, version_id, page_id, section_id, chunk_id = (uuid7() for _ in range(5))
+) -> tuple[uuid.UUID, uuid.UUID, uuid.UUID, uuid.UUID]:
+    """Document, version, page, section, one published chunk and one draft chunk."""
+    doc_id, version_id, page_id, section_id = (uuid7() for _ in range(4))
+    chunk_id, draft_chunk_id = uuid7(), uuid7()
     await conn.execute(
         """INSERT INTO content.document (id, tenant_id, title, short_title, doc_type,
              issuing_body, edition_label, edition_date, created_by)
@@ -111,16 +178,16 @@ async def _document_tree(
         section_id,
         version_id,
     )
-    await conn.execute(
-        """INSERT INTO content.chunk (id, version_id, section_id, status, text, heading_path,
-             token_count, page_start, page_end, char_start, char_end)
-           VALUES ($1, $2, $3, $4, 'A person arrested shall be informed.', $5, 7, 1, 1, 0, 36)""",
-        chunk_id,
-        version_id,
-        section_id,
-        chunk_status,
-        f"{short_title} > s.1",
-    )
+    for cid in (chunk_id, draft_chunk_id):
+        await conn.execute(
+            """INSERT INTO content.chunk (id, version_id, section_id, text, heading_path,
+                 token_count, page_start, page_end, char_start, char_end)
+               VALUES ($1, $2, $3, 'A person arrested shall be informed.', $4, 7, 1, 1, 0, 36)""",
+            cid,
+            version_id,
+            section_id,
+            f"{short_title} > s.1",
+        )
     await conn.execute(
         "INSERT INTO content.chunk_enrichment (chunk_id, keywords) VALUES ($1, '{arrest}')",
         chunk_id,
@@ -135,14 +202,8 @@ async def _document_tree(
     await conn.execute(
         "INSERT INTO content.ingestion_job (id, version_id) VALUES ($1, $2)", uuid7(), version_id
     )
-    await conn.execute(
-        """INSERT INTO content.approval (id, version_id, stage, decided_by, decision)
-           VALUES ($1, $2, 'review', $3, 'approve')""",
-        uuid7(),
-        version_id,
-        user_id,
-    )
-    return doc_id, version_id, chunk_id
+    await publish_version(conn, audit_tenant, seq, version_id, user_id, [chunk_id])
+    return doc_id, version_id, chunk_id, draft_chunk_id
 
 
 async def build_world(owner: asyncpg.Connection, tenant_id: uuid.UUID) -> World:
@@ -150,8 +211,14 @@ async def build_world(owner: asyncpg.Connection, tenant_id: uuid.UUID) -> World:
     conversation_id = uuid7()
     query_created_at = datetime.now(UTC)
     tag = tenant_id.hex[-8:]
+    seq = AuditSeq()
     async with owner.transaction():
         await set_tenant(owner, tenant_id)
+        await owner.execute(
+            "SELECT set_config('app.user_id', $1, true), "
+            "set_config('app.include_unpublished', 'on', true)",
+            str(user_id),
+        )
         await owner.execute(
             "INSERT INTO identity.unit (id, tenant_id, name) VALUES ($1, $2, 'HQ')",
             unit_id,
@@ -189,8 +256,8 @@ async def build_world(owner: asyncpg.Connection, tenant_id: uuid.UUID) -> World:
             device_id,
             user_id,
         )
-        doc_id, version_id, chunk_id = await _document_tree(
-            owner, tenant_id, user_id, f"Handbook {tag}", "published"
+        doc_id, version_id, chunk_id, draft_chunk_id = await _document_tree(
+            owner, tenant_id, tenant_id, seq, user_id, f"Handbook {tag}"
         )
         await owner.execute(
             """INSERT INTO content.corpus_version (id, tenant_id, number, reason)
@@ -271,13 +338,7 @@ async def build_world(owner: asyncpg.Connection, tenant_id: uuid.UUID) -> World:
                VALUES ($1, 'golden', 'q1', 'recall@8', 1.0)""",
             run_id,
         )
-        await owner.execute(
-            """INSERT INTO audit.audit_event (id, tenant_id, seq, action, created_at,
-                 prev_hash, hash) VALUES ($1, $2, 1, 'login', now(), $3, $3)""",
-            uuid7(),
-            tenant_id,
-            FAKE_HASH,
-        )
+        await audit_row(owner, tenant_id, seq, "login")
         await owner.execute(
             """INSERT INTO audit.audit_checkpoint (id, tenant_id, last_seq, chain_hash,
                  signature, s3_key) VALUES ($1, $2, 1, $3, '\\x00', 'audit-checkpoints/x')""",
@@ -285,8 +346,11 @@ async def build_world(owner: asyncpg.Connection, tenant_id: uuid.UUID) -> World:
             tenant_id,
             FAKE_HASH,
         )
-        shared_doc, shared_version, shared_chunk = await _document_tree(
-            owner, None, user_id, f"Shared Act {tag}", "published"
+        # Shared national document: platform-admin context and an audit row (decision 4).
+        await owner.execute("SELECT set_config('app.platform_admin', 'true', true)")
+        await audit_row(owner, tenant_id, seq, "platform_admin_write")
+        shared_doc, shared_version, shared_chunk, shared_draft = await _document_tree(
+            owner, None, tenant_id, seq, user_id, f"Shared Act {tag}"
         )
     return World(
         tenant_id=tenant_id,
@@ -297,6 +361,8 @@ async def build_world(owner: asyncpg.Connection, tenant_id: uuid.UUID) -> World:
         shared_document_id=shared_doc,
         shared_version_id=shared_version,
         shared_chunk_id=shared_chunk,
+        draft_chunk_id=draft_chunk_id,
+        shared_draft_chunk_id=shared_draft,
         query_id=query_id,
         query_created_at=query_created_at,
         feedback_id=feedback_id,

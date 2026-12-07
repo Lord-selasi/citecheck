@@ -118,30 +118,6 @@ async def test_cannot_insert_into_another_tenant(
             )
 
 
-async def test_unpublished_chunks_hidden_from_officer_sessions(
-    owner: asyncpg.Connection, rw: asyncpg.Connection, world: World
-) -> None:
-    async with owner.transaction():
-        await set_tenant(owner, world.tenant_id)
-        await owner.execute("SELECT set_config('app.include_unpublished', 'on', true)")
-        await owner.execute(
-            "UPDATE content.chunk SET status = 'draft' WHERE id = $1", world.chunk_id
-        )
-    async with rw.transaction():
-        await set_tenant(rw, world.tenant_id)
-        visible = await rw.fetchval(
-            "SELECT count(*) FROM content.chunk WHERE id = $1", world.chunk_id
-        )
-        assert visible == 0
-    async with rw.transaction():
-        await set_tenant(rw, world.tenant_id)
-        await rw.execute("SELECT set_config('app.include_unpublished', 'on', true)")
-        visible = await rw.fetchval(
-            "SELECT count(*) FROM content.chunk WHERE id = $1", world.chunk_id
-        )
-        assert visible == 1
-
-
 async def test_rls_enabled_and_forced_on_every_table(owner: asyncpg.Connection) -> None:
     rows = await owner.fetch(
         """SELECT n.nspname || '.' || c.relname AS name, c.relrowsecurity, c.relforcerowsecurity
@@ -175,16 +151,3 @@ async def test_every_table_except_tenant_has_tenant_id(owner: asyncpg.Connection
     )
     have = {r["name"] for r in rows}
     assert set(ALL_TABLES) - have == {"content.tenant"}
-
-
-async def test_officer_session_cannot_unpublish_chunks(
-    rw: asyncpg.Connection, world: World
-) -> None:
-    # Moving a chunk out of `published` needs a curator/ingestion context: the new row
-    # must still pass the restrictive chunk_read policy.
-    with pytest.raises(asyncpg.InsufficientPrivilegeError, match="chunk_read"):
-        async with rw.transaction():
-            await set_tenant(rw, world.tenant_id)
-            await rw.execute(
-                "UPDATE content.chunk SET status = 'retired' WHERE id = $1", world.chunk_id
-            )

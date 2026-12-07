@@ -1,6 +1,7 @@
 """Database access (SPEC §5.6, BUILD_PLAN M0 task 5).
 
-The only way to get a session is `tenant_session(ctx)` or `system_session(job)`. Both open
+The only ways to get a session are `tenant_session(ctx)`, `system_session(job)` and
+`platform_admin_session(ctx)`. Both open
 a transaction and set `app.tenant_id` / `app.user_id` with `set_config(..., true)`
 (transaction-local), so a pooled connection never carries one request's tenant into the
 next. Nothing else in the app may create engines or sessions (a test enforces this).
@@ -79,17 +80,23 @@ def _sessionmaker() -> async_sessionmaker[AsyncSession]:
     return async_sessionmaker(_engine(), expire_on_commit=False, autoflush=False)
 
 
-async def _apply_context(session: AsyncSession, ctx: TenantContext) -> None:
+async def _apply_context(
+    session: AsyncSession, ctx: TenantContext, *, platform_admin: bool = False
+) -> None:
+    # Every setting is written explicitly, so nothing can leak in from elsewhere.
     await session.execute(
         text(
             "SELECT set_config('app.tenant_id', :tenant_id, true), "
             "set_config('app.user_id', :user_id, true), "
-            "set_config('app.include_unpublished', :unpub, true)"
+            "set_config('app.include_unpublished', :unpub, true), "
+            "set_config('app.platform_admin', :platform, true), "
+            "set_config('app.decision_id', '', true)"
         ),
         {
             "tenant_id": str(ctx.tenant_id),
             "user_id": str(ctx.user_id) if ctx.user_id else "",
             "unpub": "on" if ctx.include_unpublished else "off",
+            "platform": "true" if platform_admin else "false",
         },
     )
 
@@ -108,24 +115,19 @@ async def tenant_session(ctx: TenantContext) -> AsyncIterator[AsyncSession]:
 async def system_session(job: SystemJob) -> AsyncIterator[AsyncSession]:
     """Session for a named system job, scoped to the configured tenant (TENANT_CODE).
 
-    The tenant id is resolved through the content.tenant RLS policy, which lets a
-    transaction that sets app.tenant_code see only that tenant's row.
+    The tenant id comes from app.tenant_id_for_code(), a narrow SECURITY DEFINER function
+    (owner decision 5); no role bypasses RLS. Jobs have no user, so they can never take a
+    publish/retire decision.
     """
     if not isinstance(job, SystemJob):
         raise MissingTenantContextError("system_session requires a named SystemJob")
     code = get_settings().tenant_code
     async with _sessionmaker()() as session, session.begin():
-        await session.execute(
-            text("SELECT set_config('app.tenant_code', :code, true)"), {"code": code}
-        )
         tenant_id = (
-            await session.execute(
-                text("SELECT id FROM content.tenant WHERE code = :code"), {"code": code}
-            )
-        ).scalar_one_or_none()
+            await session.execute(text("SELECT app.tenant_id_for_code(:code)"), {"code": code})
+        ).scalar_one()
         if tenant_id is None:
-            raise MissingTenantContextError(f"tenant {code!r} not found")
-        await session.execute(text("SELECT set_config('app.tenant_code', '', true)"))
+            raise MissingTenantContextError(f"tenant {code!r} not found or not active")
         ctx = TenantContext(
             tenant_id=tenant_id,
             user_id=None,
@@ -133,6 +135,32 @@ async def system_session(job: SystemJob) -> AsyncIterator[AsyncSession]:
         )
         await _apply_context(session, ctx)
         yield session
+
+
+@asynccontextmanager
+async def platform_admin_session(ctx: TenantContext) -> AsyncIterator[AsyncSession]:
+    """The only code path that may write shared national documents (owner decision 4).
+
+    Sets app.platform_admin = 'true'. The database still requires a
+    `platform_admin_write` audit_event in the same transaction, or the commit fails.
+    Who may call this is decided by the caller from DB permissions (M1).
+    """
+    if not isinstance(ctx, TenantContext) or ctx.user_id is None:
+        raise MissingTenantContextError("platform admin writes need an acting user")
+    async with _sessionmaker()() as session, session.begin():
+        await _apply_context(session, ctx, platform_admin=True)
+        yield session
+
+
+async def bind_decision(session: AsyncSession, approval_id: uuid.UUID) -> None:
+    """Attach an approval (inserted in this transaction) so chunk status may change.
+
+    The database checks the approval belongs to this transaction and the acting user,
+    and that its decision matches each chunk transition (owner decision 3).
+    """
+    await session.execute(
+        text("SELECT set_config('app.decision_id', :id, true)"), {"id": str(approval_id)}
+    )
 
 
 async def ping_database() -> None:

@@ -20,7 +20,8 @@ async def world(owner: asyncpg.Connection) -> World:
 
 async def gps_tenant(owner: asyncpg.Connection) -> asyncpg.Record:
     async with owner.transaction():
-        await owner.execute("SELECT set_config('app.tenant_code', 'GPS', true)")
+        gps_id = await owner.fetchval("SELECT app.tenant_id_for_code('GPS')")
+        await set_tenant(owner, gps_id)
         row = await owner.fetchrow("SELECT id, name FROM content.tenant WHERE code = 'GPS'")
     assert row is not None
     return row

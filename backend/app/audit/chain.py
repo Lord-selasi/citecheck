@@ -52,6 +52,8 @@ class AuditAction(enum.StrEnum):
     CONFIG_CHANGE = "config_change"
     PII_FILTER_FAILURE = "pii_filter_failure"
     VALIDATION_FAILURE_BURST = "validation_failure_burst"
+    # Owner decision 4 (2026-12-07): every write to a shared national document.
+    PLATFORM_ADMIN_WRITE = "platform_admin_write"
 
 
 class AuditDetailError(ValueError):

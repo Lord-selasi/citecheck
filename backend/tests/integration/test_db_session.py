@@ -97,21 +97,20 @@ async def test_error_rolls_back(world: World) -> None:
 
 
 async def test_system_session_resolves_configured_tenant(owner: asyncpg.Connection) -> None:
-    async with owner.transaction():
-        await owner.execute("SELECT set_config('app.tenant_code', 'GPS', true)")
-        gps_id = await owner.fetchval("SELECT id FROM content.tenant WHERE code = 'GPS'")
+    gps_id = await owner.fetchval("SELECT app.tenant_id_for_code('GPS')")
     async with system_session(SystemJob.PARTITION_MAINTENANCE) as session:
         row = (
             await session.execute(
                 text(
                     "SELECT app.current_tenant(), app.include_unpublished(), "
-                    "current_setting('app.tenant_code', true)"
+                    "app.platform_admin(), current_setting('app.user_id', true)"
                 )
             )
         ).one()
     assert row[0] == gps_id
     assert row[1] is False
-    assert row[2] == ""  # the lookup-by-code window is closed again
+    assert row[2] is False
+    assert row[3] == ""  # jobs have no user, so they can never take a decision
 
 
 async def test_ingestion_job_sees_unpublished() -> None:
@@ -129,6 +128,17 @@ async def test_system_session_requires_named_job() -> None:
 async def test_partition_maintenance_job_runs() -> None:
     created = await ensure_query_log_partitions({})
     assert created == 0  # the migration already made 12 months
+
+
+def test_only_db_module_sets_privileged_settings() -> None:
+    """app.platform_admin and app.decision_id are set only by app/core/db.py helpers."""
+    forbidden = re.compile(r"app\.platform_admin|app\.decision_id|app\.include_unpublished")
+    offenders = [
+        str(path.relative_to(APP_DIR))
+        for path in APP_DIR.rglob("*.py")
+        if path.name != "db.py" and forbidden.search(path.read_text())
+    ]
+    assert offenders == []
 
 
 def test_only_db_module_creates_engines_or_sessions() -> None:
