@@ -1,0 +1,65 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "AppBucketObjects",
+      "Effect": "Allow",
+      "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"],
+      "Resource": "arn:aws:s3:::REPLACE_APP_BUCKET/*"
+    },
+    {
+      "Sid": "AuditBucketWriteOnly",
+      "Effect": "Allow",
+      "Action": ["s3:PutObject", "s3:GetObject", "s3:PutObjectRetention"],
+      "Resource": "arn:aws:s3:::REPLACE_AUDIT_BUCKET/*"
+    },
+    {
+      "Sid": "ListBuckets",
+      "Effect": "Allow",
+      "Action": "s3:ListBucket",
+      "Resource": ["arn:aws:s3:::REPLACE_APP_BUCKET", "arn:aws:s3:::REPLACE_AUDIT_BUCKET"]
+    },
+    {
+      "Sid": "KmsForS3AndSecrets",
+      "Effect": "Allow",
+      "Action": ["kms:Decrypt", "kms:GenerateDataKey", "kms:Encrypt"],
+      "Resource": "arn:aws:kms:eu-west-2:REPLACE_ACCOUNT_ID:key/REPLACE_KMS_KEY_ID"
+    },
+    {
+      "Sid": "NamedSecretsOnly",
+      "Effect": "Allow",
+      "Action": "secretsmanager:GetSecretValue",
+      "Resource": "arn:aws:secretsmanager:eu-west-2:REPLACE_ACCOUNT_ID:secret:citecheck/prod/*"
+    },
+    {
+      "Sid": "BedrockConfiguredModelOnly",
+      "Effect": "Allow",
+      "Action": ["bedrock:InvokeModel", "bedrock:InvokeModelWithResponseStream"],
+      "Resource": "REPLACE_BEDROCK_MODEL_ARN"
+    },
+    {
+      "Sid": "TextractWeakOcrPages",
+      "Effect": "Allow",
+      "Action": "textract:AnalyzeDocument",
+      "Resource": "*"
+    },
+    {
+      "Sid": "TranscribeStreaming",
+      "Effect": "Allow",
+      "Action": ["transcribe:StartStreamTranscription", "transcribe:StartStreamTranscriptionWebSocket"],
+      "Resource": "*"
+    },
+    {
+      "Sid": "SmsInvitations",
+      "Effect": "Allow",
+      "Action": "sns:Publish",
+      "Resource": "*"
+    },
+    {
+      "Sid": "AppLogs",
+      "Effect": "Allow",
+      "Action": ["logs:CreateLogStream", "logs:PutLogEvents", "logs:DescribeLogStreams"],
+      "Resource": "arn:aws:logs:eu-west-2:REPLACE_ACCOUNT_ID:log-group:/citecheck/*"
+    }
+  ]
+}

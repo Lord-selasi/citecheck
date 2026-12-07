@@ -1,0 +1,16 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "SpendCapReachedDenyPaidAiServices",
+      "Effect": "Deny",
+      "Action": [
+        "bedrock:InvokeModel",
+        "bedrock:InvokeModelWithResponseStream",
+        "textract:*",
+        "transcribe:*"
+      ],
+      "Resource": "*"
+    }
+  ]
+}
