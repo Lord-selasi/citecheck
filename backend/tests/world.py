@@ -1,0 +1,303 @@
+"""Builds one row in every app table for a tenant, plus a shared document, so security
+tests are never vacuous (a zero-row assertion on an empty table proves nothing)."""
+
+import hashlib
+import uuid
+from dataclasses import dataclass
+from datetime import UTC, datetime
+
+import asyncpg
+
+from app.core.ids import uuid7
+from tests.conftest import set_tenant
+
+FAKE_HASH = "0" * 64
+
+# Every table in SPEC §5 (as amended 2026-12-06).
+ALL_TABLES = (
+    "content.tenant",
+    "content.document",
+    "content.document_version",
+    "content.page",
+    "content.section",
+    "content.chunk",
+    "content.chunk_enrichment",
+    "content.ocr_correction",
+    "content.ingestion_job",
+    "content.approval",
+    "content.corpus_version",
+    "content.abbreviation",
+    "content.stt_vocabulary",
+    "identity.app_user",
+    "identity.unit",
+    "identity.role",
+    "identity.user_role",
+    "identity.invitation",
+    "identity.device",
+    "activity.conversation",
+    "activity.query_log",
+    "activity.answer_citation",
+    "activity.feedback",
+    "activity.feedback_review",
+    "activity.offline_event",
+    "activity.eval_run",
+    "activity.eval_result",
+    "audit.audit_event",
+    "audit.audit_checkpoint",
+)
+
+# Tables whose rows can be shared (tenant_id NULL) under a shared national document.
+SHARED_CAPABLE = (
+    "content.document",
+    "content.document_version",
+    "content.page",
+    "content.section",
+    "content.chunk",
+    "content.chunk_enrichment",
+    "content.ocr_correction",
+    "content.ingestion_job",
+    "content.approval",
+)
+
+
+@dataclass(frozen=True)
+class World:
+    tenant_id: uuid.UUID
+    user_id: uuid.UUID
+    document_id: uuid.UUID
+    version_id: uuid.UUID
+    chunk_id: uuid.UUID
+    shared_document_id: uuid.UUID
+    shared_version_id: uuid.UUID
+    shared_chunk_id: uuid.UUID
+    query_id: uuid.UUID
+    query_created_at: datetime
+    feedback_id: uuid.UUID
+
+
+async def _document_tree(
+    conn: asyncpg.Connection,
+    tenant_id: uuid.UUID | None,
+    user_id: uuid.UUID,
+    short_title: str,
+    chunk_status: str,
+) -> tuple[uuid.UUID, uuid.UUID, uuid.UUID]:
+    doc_id, version_id, page_id, section_id, chunk_id = (uuid7() for _ in range(5))
+    await conn.execute(
+        """INSERT INTO content.document (id, tenant_id, title, short_title, doc_type,
+             issuing_body, edition_label, edition_date, created_by)
+           VALUES ($1, $2, $3, $3, 'handbook', 'Test body', '1st', '2020-01-01', $4)""",
+        doc_id,
+        tenant_id,
+        short_title,
+        user_id,
+    )
+    # Children omit tenant_id: the trigger copies it from the parent (decision C).
+    await conn.execute(
+        """INSERT INTO content.document_version (id, document_id, version_label, sha256)
+           VALUES ($1, $2, 'v1', $3)""",
+        version_id,
+        doc_id,
+        hashlib.sha256(version_id.bytes).hexdigest(),
+    )
+    await conn.execute(
+        "INSERT INTO content.page (id, version_id, page_no) VALUES ($1, $2, 1)",
+        page_id,
+        version_id,
+    )
+    await conn.execute(
+        """INSERT INTO content.section (id, version_id, path, ordinal)
+           VALUES ($1, $2, 's.1', 1)""",
+        section_id,
+        version_id,
+    )
+    await conn.execute(
+        """INSERT INTO content.chunk (id, version_id, section_id, status, text, heading_path,
+             token_count, page_start, page_end, char_start, char_end)
+           VALUES ($1, $2, $3, $4, 'A person arrested shall be informed.', $5, 7, 1, 1, 0, 36)""",
+        chunk_id,
+        version_id,
+        section_id,
+        chunk_status,
+        f"{short_title} > s.1",
+    )
+    await conn.execute(
+        "INSERT INTO content.chunk_enrichment (chunk_id, keywords) VALUES ($1, '{arrest}')",
+        chunk_id,
+    )
+    await conn.execute(
+        """INSERT INTO content.ocr_correction (id, page_id, original_text, corrected_text,
+             corrected_by) VALUES ($1, $2, 'arrestcd', 'arrested', $3)""",
+        uuid7(),
+        page_id,
+        user_id,
+    )
+    await conn.execute(
+        "INSERT INTO content.ingestion_job (id, version_id) VALUES ($1, $2)", uuid7(), version_id
+    )
+    await conn.execute(
+        """INSERT INTO content.approval (id, version_id, stage, decided_by, decision)
+           VALUES ($1, $2, 'review', $3, 'approve')""",
+        uuid7(),
+        version_id,
+        user_id,
+    )
+    return doc_id, version_id, chunk_id
+
+
+async def build_world(owner: asyncpg.Connection, tenant_id: uuid.UUID) -> World:
+    user_id, unit_id, role_id, query_id, feedback_id, run_id = (uuid7() for _ in range(6))
+    conversation_id = uuid7()
+    query_created_at = datetime.now(UTC)
+    tag = tenant_id.hex[-8:]
+    async with owner.transaction():
+        await set_tenant(owner, tenant_id)
+        await owner.execute(
+            "INSERT INTO identity.unit (id, tenant_id, name) VALUES ($1, $2, 'HQ')",
+            unit_id,
+            tenant_id,
+        )
+        await owner.execute(
+            """INSERT INTO identity.app_user (id, tenant_id, service_number, display_name,
+                 unit_id, status) VALUES ($1, $2, $3, 'Test Officer', $4, 'active')""",
+            user_id,
+            tenant_id,
+            f"SN{tag}",
+            unit_id,
+        )
+        await owner.execute(
+            """INSERT INTO identity.role (id, tenant_id, name, permissions)
+               VALUES ($1, $2, 'officer', '{ask}')""",
+            role_id,
+            tenant_id,
+        )
+        await owner.execute(
+            "INSERT INTO identity.user_role (user_id, role_id) VALUES ($1, $2)", user_id, role_id
+        )
+        await owner.execute(
+            """INSERT INTO identity.invitation (id, tenant_id, service_number, phone_hmac,
+                 token_hash, otp_hash, expires_at)
+               VALUES ($1, $2, $3, '\\x00', $4, '\\x00', now() + interval '48 hours')""",
+            uuid7(),
+            tenant_id,
+            f"SN{tag}",
+            uuid7().bytes,
+        )
+        device_id = uuid7()
+        await owner.execute(
+            "INSERT INTO identity.device (id, user_id, label) VALUES ($1, $2, 'phone')",
+            device_id,
+            user_id,
+        )
+        doc_id, version_id, chunk_id = await _document_tree(
+            owner, tenant_id, user_id, f"Handbook {tag}", "published"
+        )
+        await owner.execute(
+            """INSERT INTO content.corpus_version (id, tenant_id, number, reason)
+               VALUES ($1, $2, 1, 'test')""",
+            uuid7(),
+            tenant_id,
+        )
+        await owner.execute(
+            """INSERT INTO content.abbreviation (id, tenant_id, short_form, expansion)
+               VALUES ($1, $2, 'CID', 'Criminal Investigations Department')""",
+            uuid7(),
+            tenant_id,
+        )
+        await owner.execute(
+            """INSERT INTO content.stt_vocabulary (id, tenant_id, term, category)
+               VALUES ($1, $2, 'Inspector', 'rank')""",
+            uuid7(),
+            tenant_id,
+        )
+        await owner.execute(
+            """INSERT INTO activity.conversation (id, tenant_id, user_id, device_id)
+               VALUES ($1, $2, $3, $4)""",
+            conversation_id,
+            tenant_id,
+            user_id,
+            device_id,
+        )
+        await owner.execute(
+            """INSERT INTO activity.query_log (id, tenant_id, user_id, conversation_id,
+                 created_at, input_mode, question_masked, outcome)
+               VALUES ($1, $2, $3, $4, $5, 'text', 'masked question', 'answered')""",
+            query_id,
+            tenant_id,
+            user_id,
+            conversation_id,
+            query_created_at,
+        )
+        await owner.execute(
+            """INSERT INTO activity.answer_citation (id, query_id, query_created_at,
+                 sentence_index, chunk_id, version_id, quote, quote_match, verified)
+               VALUES ($1, $2, $3, 0, $4, $5, 'shall be informed', true, true)""",
+            uuid7(),
+            query_id,
+            query_created_at,
+            chunk_id,
+            version_id,
+        )
+        await owner.execute(
+            """INSERT INTO activity.feedback (id, query_id, query_created_at, user_id, rating)
+               VALUES ($1, $2, $3, $4, 'helpful')""",
+            feedback_id,
+            query_id,
+            query_created_at,
+            user_id,
+        )
+        await owner.execute(
+            """INSERT INTO activity.feedback_review (id, feedback_id, status, reviewed_by)
+               VALUES ($1, $2, 'open', $3)""",
+            uuid7(),
+            feedback_id,
+            user_id,
+        )
+        await owner.execute(
+            """INSERT INTO activity.offline_event (id, tenant_id, user_id, occurred_at, kind)
+               VALUES ($1, $2, $3, now(), 'search')""",
+            uuid7(),
+            tenant_id,
+            user_id,
+        )
+        await owner.execute(
+            """INSERT INTO activity.eval_run (id, tenant_id, started_at, finished_at, trigger,
+                 passed) VALUES ($1, $2, now(), now(), 'manual', true)""",
+            run_id,
+            tenant_id,
+        )
+        await owner.execute(
+            """INSERT INTO activity.eval_result (run_id, set_name, question_id, metric, value)
+               VALUES ($1, 'golden', 'q1', 'recall@8', 1.0)""",
+            run_id,
+        )
+        await owner.execute(
+            """INSERT INTO audit.audit_event (id, tenant_id, seq, action, created_at,
+                 prev_hash, hash) VALUES ($1, $2, 1, 'login', now(), $3, $3)""",
+            uuid7(),
+            tenant_id,
+            FAKE_HASH,
+        )
+        await owner.execute(
+            """INSERT INTO audit.audit_checkpoint (id, tenant_id, last_seq, chain_hash,
+                 signature, s3_key) VALUES ($1, $2, 1, $3, '\\x00', 'audit-checkpoints/x')""",
+            uuid7(),
+            tenant_id,
+            FAKE_HASH,
+        )
+        shared_doc, shared_version, shared_chunk = await _document_tree(
+            owner, None, user_id, f"Shared Act {tag}", "published"
+        )
+    return World(
+        tenant_id=tenant_id,
+        user_id=user_id,
+        document_id=doc_id,
+        version_id=version_id,
+        chunk_id=chunk_id,
+        shared_document_id=shared_doc,
+        shared_version_id=shared_version,
+        shared_chunk_id=shared_chunk,
+        query_id=query_id,
+        query_created_at=query_created_at,
+        feedback_id=feedback_id,
+    )
