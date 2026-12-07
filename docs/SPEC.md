@@ -93,7 +93,8 @@ Pin exact versions in lock files. Record chosen versions in `docs/DECISIONS.md`.
 **Backend (Python 3.12):** fastapi, uvicorn, pydantic v2, pydantic-settings,
 sqlalchemy 2 (async) with asyncpg, alembic, pgvector (python), arq, redis, httpx,
 python-jose or authlib (JWT validation), litellm (LLM gateway to Bedrock), boto3,
-structlog, tenacity, orjson.
+structlog, tenacity, orjson, cryptography (PyCA; AES-GCM field encryption and Ed25519
+audit checkpoint signing; approved 2026-12-06).
 
 **Ingestion:** docling, pypdfium2, paddleocr (or docling's OCR engine), opencv-python-headless,
 Pillow, rapidfuzz.
@@ -114,6 +115,9 @@ self-hosted SVG). See `docs/UX.md`.
 
 **Infra:** Docker, Docker Compose, Caddy 2, PostgreSQL 16 with pgvector (RDS in AWS,
 `pgvector/pgvector:pg16` image locally), Redis 7, Keycloak 26.
+
+**Tooling (not runtime libraries):** uv (Python lock files), gitleaks (secret scan, run in
+Docker). All Python tooling runs inside Docker; no host Python is required.
 
 **AWS (region `eu-west-2` by default, configurable):** EC2, RDS PostgreSQL, S3,
 Secrets Manager, Bedrock, Textract (weak OCR pages only), Transcribe (optional STT),
@@ -147,7 +151,7 @@ Nothing else without approval (CLAUDE.md rule 2).
 /infra
   docker-compose.yml, docker-compose.prod.yml, Caddyfile, keycloak/realm-export.json
   /aws            # setup notes or IaC for EC2, RDS, S3, Budgets
-/docs             # SPEC.md, BUILD_PLAN.md, DECISIONS.md
+/docs             # SPEC.md, BUILD_PLAN.md, UX.md, DECISIONS.md
 CLAUDE.md, Makefile, .env.example, .gitignore
 ```
 
@@ -160,7 +164,17 @@ locally and in S3 `originals/` in production.
 
 PostgreSQL 16 + pgvector. Schemas: `content`, `identity`, `activity`, `audit`.
 IDs: UUID v7 generated in the app. Times: `timestamptz` UTC. Enums as PostgreSQL enums.
-Every tenant-owned table has `tenant_id uuid not null` (except shared docs, see below).
+
+**Every table except `content.tenant` has a `tenant_id uuid` column** (owner decision C,
+2026-12-06):
+- `identity.*`, `activity.*`, `audit.*` and the per-tenant content tables (`abbreviation`,
+  `stt_vocabulary`, `corpus_version`): `tenant_id uuid not null`.
+- Content under a document (`document`, `document_version`, `page`, `section`, `chunk`,
+  `chunk_enrichment`, `ocr_correction`, `ingestion_job`, `approval`): `tenant_id` is NULL
+  when the document is a shared national document, otherwise the owning tenant.
+- On child tables `tenant_id` is copied from the parent row by a BEFORE INSERT trigger;
+  an insert whose supplied `tenant_id` differs from the parent's is rejected.
+- One standard RLS policy on every table (§5.6).
 
 ### 5.1 Enums
 
@@ -177,21 +191,23 @@ Every tenant-owned table has `tenant_id uuid not null` (except shared docs, see 
 | Table | Columns (key ones) | Notes |
 | --- | --- | --- |
 | `tenant` | id, code (unique), name, status, settings jsonb, created_at | Seed one: GPS |
-| `document` | id, tenant_id (null = shared national doc), title, short_title, doc_type, issuing_body, classification, status, edition_label, edition_date, created_by, approved_by, created_at | `(tenant_id, short_title)` unique |
-| `document_version` | id, document_id, version_label, effective_from, effective_to, source_s3_key, sha256, page_count, ocr_used, ocr_mean_confidence, published_at, superseded_by | sha256 unique per document |
-| `page` | id, version_id, page_no, image_s3_key, has_text_layer, ocr_engine, ocr_confidence, reviewed_by, reviewed_at | One row per page |
-| `section` | id, version_id, parent_id, path, number, heading, ordinal, page_start, page_end | `(version_id, path)` unique |
+| `document` | id, tenant_id (null = shared national doc), title, short_title, doc_type, issuing_body, classification, status, edition_label, edition_date, created_by, approved_by, created_at | `(tenant_id, short_title)` unique. `status` is derived from its versions (maintained by trigger; rules confirmed in M1) |
+| `document_version` | id, document_id, tenant_id, status (doc_status), version_label, effective_from, effective_to, source_s3_key, sha256, page_count, ocr_used, ocr_mean_confidence, published_at, superseded_by | sha256 unique per document. **Status lives here** (owner decision J); publishing a new version sets the previous published version to `superseded` |
+| `page` | id, version_id, tenant_id, page_no, image_s3_key, has_text_layer, ocr_engine, ocr_confidence, reviewed_by, reviewed_at | One row per page |
+| `section` | id, version_id, tenant_id, parent_id, path, number, heading, ordinal, page_start, page_end | `(version_id, path)` unique |
 | `chunk` | id, version_id, section_id, tenant_id, classification, status, text, heading_path, token_count, page_start, page_end, char_start, char_end, embedding vector(1024), sparse jsonb, embedding_model, tsv tsvector | HNSW on embedding (cosine); GIN on tsv; btree (tenant_id, status) |
-| `chunk_enrichment` | chunk_id, keywords text[], defined_terms text[], cross_refs uuid[] | Never shown as source text |
-| `ocr_correction` | id, page_id, original_text, corrected_text, corrected_by, created_at | Re-runs apply these |
-| `ingestion_job` | id, version_id, status, step_log jsonb, error, started_at, finished_at | |
-| `approval` | id, version_id, stage, decided_by, decision, note, decided_at | Publisher ≠ uploader |
+| `chunk_enrichment` | chunk_id, tenant_id, keywords text[], defined_terms text[], cross_refs uuid[] | Never shown as source text |
+| `ocr_correction` | id, page_id, tenant_id, original_text, corrected_text, corrected_by, created_at | Re-runs apply these |
+| `ingestion_job` | id, version_id, tenant_id, status, step_log jsonb, error, started_at, finished_at | |
+| `approval` | id, version_id, tenant_id, stage, decided_by, decision, note, decided_at | Publisher ≠ uploader |
 | `corpus_version` | id, tenant_id, number (int), published_at, reason | Incremented on every publish/retire/withdraw; used in cache keys |
 | `abbreviation` | id, tenant_id, short_form, expansion, created_by | Used by query rewrite (§7.2). Seed: CID, OCC, DCOP, MTTD, IGP; owner extends |
 | `stt_vocabulary` | id, tenant_id, term, spoken_forms text[], category (rank, place, act, acronym, name) | Speech-to-text hints (§8) |
 
-`chunk.status` and `chunk.classification` are copied from the document by a trigger on
-publish/supersede/retire so the retrieval filter is one indexed predicate.
+`chunk.status` is copied from its `document_version.status` and `chunk.classification`
+from the document, by a trigger on publish/supersede/retire, so the retrieval filter is
+one indexed predicate. When a new version is published, the old version's chunks become
+`superseded` (details confirmed in M1).
 
 ### 5.3 identity
 
@@ -199,25 +215,27 @@ publish/supersede/retire so the retrieval filter is one indexed predicate.
 | --- | --- | --- |
 | `app_user` | id, tenant_id, idp_subject (Keycloak sub, unique), service_number, display_name, rank, unit_id, status, phone_hmac, created_at, activated_at, deactivated_at, deactivated_reason | `(tenant_id, service_number)` unique |
 | `unit` | id, tenant_id, parent_id, name, level, region | |
-| `role` / `user_role` | role: id, tenant_id, name, permissions text[]; user_role: user_id, role_id, scope_unit_id, granted_by, granted_at, expires_at | Roles: officer, supervisor, curator, auditor, tenant_admin |
+| `role` / `user_role` | role: id, tenant_id, name, permissions text[]; user_role: user_id, role_id, tenant_id, scope_unit_id, granted_by, granted_at, expires_at | Roles: officer, supervisor, curator, auditor, tenant_admin |
 | `invitation` | id, tenant_id, service_number, phone_hmac, token_hash, otp_hash, expires_at, used_at, attempts, issued_by, created_at | Single use, 48 h, max 5 attempts |
-| `device` | id, user_id, label, platform, credential_id, first_seen, last_seen, revoked_at, revoked_by | |
+| `device` | id, user_id, tenant_id, label, platform, credential_id, first_seen, last_seen, revoked_at, revoked_by | |
 
 ### 5.4 activity
 
 | Table | Columns | Notes |
 | --- | --- | --- |
 | `conversation` | id, tenant_id, user_id, device_id, started_at | |
-| `query_log` | id, tenant_id, user_id, unit_id, conversation_id, device_id, created_at, input_mode, stt_confidence, question_masked, question_original_enc bytea, rewritten_query, pii_entities jsonb (types and counts only), retrieved_chunk_ids uuid[], rerank_scores real[], gate_score, answer_json jsonb, outcome, dropped_sentences int, limited_verification bool, cache_hit bool, corpus_version int, model_versions jsonb, prompt_version, latency_ms jsonb, client_ip_hmac | Partitioned by month on created_at. Append-only |
-| `answer_citation` | query_id, sentence_index, chunk_id, version_id, quote, quote_match bool, entailment_score real, verified bool | Append-only |
-| `feedback` | id, query_id, user_id, rating, comment, created_at | Append-only; review status lives in `feedback_review` |
-| `feedback_review` | id, feedback_id, status, reviewed_by, error_code, resolution, created_at | |
+| `query_log` | id, tenant_id, user_id, unit_id, conversation_id, device_id, created_at, input_mode, stt_confidence, question_masked, question_original_enc bytea, rewritten_query, pii_entities jsonb (types and counts only), retrieved_chunk_ids uuid[], rerank_scores real[], gate_score, answer_json jsonb, outcome, dropped_sentences int, limited_verification bool, cache_hit bool, corpus_version int, model_versions jsonb, prompt_version, latency_ms jsonb, client_ip_hmac | **Primary key `(id, created_at)`** (required by partitioning). Partitioned by month on created_at. Append-only |
+| `answer_citation` | query_id, query_created_at, tenant_id, sentence_index, chunk_id, version_id, quote, quote_match bool, entailment_score real, verified bool | Composite FK `(query_id, query_created_at)` → `query_log(id, created_at)`. Append-only |
+| `feedback` | id, query_id, query_created_at, tenant_id, user_id, rating, comment, created_at | Composite FK `(query_id, query_created_at)` → `query_log`. Append-only; review status lives in `feedback_review` |
+| `feedback_review` | id, feedback_id, tenant_id, status, reviewed_by, error_code, resolution, created_at | **Append-only** (owner decision A): every status change is a new row; the current status is the latest row per `feedback_id` |
 | `offline_event` | id, tenant_id, user_id, device_id, occurred_at, uploaded_at, kind (search, open_section), payload_masked jsonb | Offline activity uploaded on reconnect |
-| `eval_run` | id, started_at, finished_at, trigger (manual, release, document_change), corpus_version, model_versions jsonb, prompt_version, settings jsonb, passed bool, report_s3_key | One per `make eval` |
-| `eval_result` | run_id, set_name, question_id, metric, value real, detail jsonb | One row per question per metric |
+| `eval_run` | id, tenant_id, started_at, finished_at, trigger (manual, release, document_change), corpus_version, model_versions jsonb, prompt_version, settings jsonb, passed bool, report_s3_key | One per `make eval`. Append-only: written once, when the run finishes |
+| `eval_result` | run_id, tenant_id, set_name, question_id, metric, value real, detail jsonb | One row per question per metric |
 
-`question_original_enc` is encrypted with AES-GCM using a data key from Secrets Manager
-(envelope: key id stored alongside). Only the audit "investigation read" path decrypts it.
+`question_original_enc` is encrypted with AES-GCM using a data key from Secrets Manager.
+The key id travels inside the bytea (owner decision G): `version (1 byte) ‖ key-id length
+(1 byte) ‖ key id (UTF-8) ‖ nonce (12 bytes) ‖ ciphertext+tag`. Only the audit
+"investigation read" path decrypts it.
 
 ### 5.5 audit
 
@@ -235,26 +253,30 @@ config_change, pii_filter_failure, validation_failure_burst.
 
 - `app_owner`: owns tables, used only by migrations.
 - `app_rw`: used by `api` and `worker`. SELECT/INSERT on all; UPDATE only on
-  `content.*`, `identity.*`, `activity.feedback_review`; **no UPDATE/DELETE on
-  `activity.query_log`, `activity.answer_citation`, `activity.feedback`,
-  `activity.offline_event`, `audit.*`.**
-- RLS enabled and FORCED on every tenant table.
+  `content.*` and `identity.*`; **no UPDATE or DELETE on any `activity.*` or `audit.*`
+  table** (CLAUDE.md rule 8; owner decision A). No DELETE anywhere.
+- RLS enabled and FORCED on every table.
 
 ```sql
 -- per request, inside the transaction, from the verified token
 SELECT set_config('app.tenant_id', $1, true);
 SELECT set_config('app.user_id',   $2, true);
 
+-- missing_ok = true: an unset setting yields NULL/'' and the policy yields no rows
+-- instead of an error.
 CREATE POLICY chunk_read ON content.chunk FOR SELECT USING (
   status = 'published'
-  AND (tenant_id IS NULL OR tenant_id = current_setting('app.tenant_id')::uuid)
+  AND current_setting('app.tenant_id', true) IS NOT NULL
+  AND current_setting('app.tenant_id', true) <> ''
+  AND (tenant_id IS NULL OR tenant_id = current_setting('app.tenant_id', true)::uuid)
 );
-CREATE POLICY tenant_isolation ON activity.query_log
-  USING (tenant_id = current_setting('app.tenant_id')::uuid);
--- same tenant_isolation pattern on every tenant table
+-- the standard tenant_isolation policy on every other table is the same tenant check
+-- (context set AND (tenant_id IS NULL OR tenant_id = context)); on NOT NULL tables the
+-- IS NULL branch can never match.
 ```
 
-A request with no `app.tenant_id` set must see zero rows (test this).
+A request with no `app.tenant_id` set must see zero rows in every table, shared rows
+included (owner decision B; test this).
 
 ---
 
