@@ -1,0 +1,42 @@
+[project]
+name = "citecheck-models"
+version = "0.1.0"
+description = "Internal models service: embed, rerank, pii, tts (M0: /healthz only)"
+requires-python = "==3.12.*"
+# M0 is health-only (owner decision I). ML libraries from SPEC §3 arrive in M1/M2.
+dependencies = [
+  "fastapi>=0.115",
+  "uvicorn>=0.32",
+  "structlog>=24.4",
+  "orjson>=3.10",
+]
+
+[dependency-groups]
+dev = [
+  "pytest>=8.3",
+  "httpx>=0.28",
+  "ruff>=0.8",
+  "mypy>=1.13",
+]
+
+[tool.uv]
+exclude-newer = "2026-11-22T00:00:00Z"
+package = false
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "S", "RUF", "SIM", "PT"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101"]
+
+[tool.mypy]
+strict = true
+python_version = "3.12"
+files = ["app", "tests"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

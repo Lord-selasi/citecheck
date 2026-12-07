@@ -16,7 +16,8 @@ env:
 ## Start the full local stack and wait until /readyz is green.
 dev: env
 	$(COMPOSE) up -d --build --wait
-	$(COMPOSE) run --rm --no-deps api python -m app.core.readycheck http://caddy/api/readyz
+	@echo "Checking /readyz through Caddy..."
+	@curl -fsk --retry 10 --retry-delay 3 --retry-all-errors https://localhost:8443/api/readyz && echo
 
 down:
 	$(COMPOSE) down

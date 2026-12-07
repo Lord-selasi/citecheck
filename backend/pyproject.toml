@@ -1,0 +1,69 @@
+[project]
+name = "citecheck-backend"
+version = "0.1.0"
+description = "CiteCheck API and worker"
+requires-python = "==3.12.*"
+# Allowed list: SPEC §3. Exact versions are pinned in uv.lock.
+dependencies = [
+  "fastapi>=0.115",
+  "uvicorn>=0.32",
+  "pydantic>=2.9",
+  "pydantic-settings>=2.6",
+  "sqlalchemy[asyncio]>=2.0.36",
+  "asyncpg>=0.30",
+  "alembic>=1.14",
+  "pgvector>=0.3.6",
+  "arq>=0.26",
+  "redis>=5.2",
+  "httpx>=0.28",
+  "boto3>=1.35",
+  "structlog>=24.4",
+  "tenacity>=9.0",
+  "orjson>=3.10",
+  "cryptography>=44",
+]
+
+[dependency-groups]
+dev = [
+  "pytest>=8.3",
+  "pytest-asyncio>=0.24",
+  "hypothesis>=6.120",
+  "respx>=0.21",
+  "ruff>=0.8",
+  "mypy>=1.13",
+]
+
+[tool.uv]
+# Supply-chain guard: never resolve a release younger than about two weeks.
+exclude-newer = "2026-11-22T00:00:00Z"
+package = false
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "S", "ASYNC", "RUF", "SIM", "PT"]
+ignore = []
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "S105", "S106"]
+"migrations/**" = ["E501"]
+
+[tool.mypy]
+strict = true
+python_version = "3.12"
+files = ["app", "tests", "migrations"]
+plugins = ["pydantic.mypy"]
+
+[[tool.mypy.overrides]]
+module = ["asyncpg.*", "boto3.*", "botocore.*", "arq.*", "pgvector.*"]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "session"
+asyncio_default_test_loop_scope = "session"
+testpaths = ["tests"]
+addopts = "-ra --strict-markers"
+markers = ["integration: needs Postgres/Redis from docker compose"]

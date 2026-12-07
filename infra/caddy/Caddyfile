@@ -1,0 +1,71 @@
+# Edge proxy (SPEC §2.1, §9.4). Local: SITE_ADDRESS=localhost uses Caddy's internal CA.
+# Production: SITE_ADDRESS=<owner's domain> gets a Let's Encrypt certificate.
+# The coarse per-IP rate limit (SPEC §9.4) needs a Caddy plugin; see DECISIONS.md.
+{
+	admin off
+}
+
+(app_headers) {
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		Content-Security-Policy "default-src 'self'; connect-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; frame-ancestors 'none'"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "no-referrer"
+		Permissions-Policy "microphone=(self), camera=(), geolocation=()"
+		-Server
+	}
+}
+
+{$SITE_ADDRESS:localhost} {
+	tls {
+		protocols tls1.2 tls1.3
+	}
+
+	handle_path /api/* {
+		import app_headers
+
+		# Document upload is the only large body (SPEC §6: <= 200 MB). The api enforces
+		# admin role, step-up auth and the IP allow list; Caddy only caps size.
+		@upload path /v1/admin/documents
+		@not_upload not path /v1/admin/documents
+		request_body @upload {
+			max_size 200MB
+		}
+		request_body @not_upload {
+			max_size 1MB
+		}
+
+		reverse_proxy api:8000 {
+			# SSE answers must not be buffered.
+			flush_interval -1
+		}
+	}
+
+	handle /auth/* {
+		# Keycloak sets its own CSP for its login pages; the app CSP would break them.
+		header {
+			Strict-Transport-Security "max-age=31536000; includeSubDomains"
+			X-Content-Type-Options "nosniff"
+			Referrer-Policy "no-referrer"
+			-Server
+		}
+		request_body {
+			max_size 1MB
+		}
+
+		# Keycloak admin console and admin API only from the admin allow list (SPEC §12.4).
+		@kc_admin_blocked {
+			path /auth/admin /auth/admin/*
+			not remote_ip {$ADMIN_ALLOWED_CIDRS:private_ranges}
+		}
+		respond @kc_admin_blocked 403
+
+		reverse_proxy keycloak:8080
+	}
+
+	# The PWA arrives in M3; until then there is nothing to serve.
+	handle {
+		import app_headers
+		respond 404
+	}
+}

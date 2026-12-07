@@ -1,0 +1,90 @@
+# Production on one EC2 host (SPEC §2.1, §16). Database is RDS; no postgres container.
+# Secrets are fetched from Secrets Manager at boot into /run/citecheck/secrets.env
+# (tmpfs, root-only, never on disk): see infra/aws/README.md. Run with:
+#   docker compose --env-file /run/citecheck/secrets.env -f infra/docker-compose.prod.yml up -d --build
+
+x-backend: &backend
+  build:
+    context: ../backend
+    target: prod
+  restart: unless-stopped
+  env_file: /run/citecheck/secrets.env
+  environment:
+    APP_ENV: prod
+    DATABASE_URL: postgresql+asyncpg://app_rw:${APP_RW_PASSWORD}@${RDS_HOST}:5432/citecheck?ssl=verify-full
+    MIGRATION_DATABASE_URL: postgresql+asyncpg://app_owner:${APP_OWNER_PASSWORD}@${RDS_HOST}:5432/citecheck?ssl=verify-full
+    REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
+    MODELS_URL: http://models:8001
+    KEYCLOAK_HEALTH_URL: http://keycloak:9000/auth/health/ready
+    STORAGE_BACKEND: s3
+  logging:
+    driver: awslogs
+    options:
+      awslogs-region: ${AWS_REGION}
+      awslogs-group: /citecheck/app
+      awslogs-create-group: "false"
+  depends_on:
+    redis:
+      condition: service_healthy
+
+services:
+  caddy:
+    image: caddy:2.11.9-alpine
+    restart: unless-stopped
+    ports:
+      - "443:443"
+      - "80:80"
+    environment:
+      SITE_ADDRESS: ${SITE_ADDRESS}
+      ADMIN_ALLOWED_CIDRS: ${ADMIN_ALLOWED_CIDRS}
+    volumes:
+      - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+
+  api:
+    <<: *backend
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/healthz', timeout=2)"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+
+  worker:
+    <<: *backend
+    command: ["arq", "app.worker.WorkerSettings"]
+
+  models:
+    build:
+      context: ../models-svc
+      target: prod
+    restart: unless-stopped
+
+  redis:
+    image: redis:7.4.12-alpine
+    restart: unless-stopped
+    command: ["sh", "-c", "exec redis-server --requirepass \"$$REDIS_PASSWORD\" --maxmemory 512mb --maxmemory-policy allkeys-lru --save '' --appendonly no"]
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli ping | grep -q PONG"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.8.2
+    restart: unless-stopped
+    command: ["start"]
+    environment:
+      KC_DB: postgres
+      KC_DB_URL: jdbc:postgresql://${RDS_HOST}:5432/keycloak?sslmode=verify-full
+      KC_DB_USERNAME: keycloak
+      KC_DB_PASSWORD: ${KEYCLOAK_DB_PASSWORD}
+      KC_HTTP_ENABLED: "true"
+      KC_HTTP_RELATIVE_PATH: /auth
+      KC_HEALTH_ENABLED: "true"
+      KC_PROXY_HEADERS: xforwarded
+      KC_HOSTNAME: https://${SITE_ADDRESS}/auth
+
+volumes:
+  caddy_data:
