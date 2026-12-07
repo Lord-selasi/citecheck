@@ -236,12 +236,12 @@ sudo docker compose --env-file /run/citecheck/secrets.env -f infra/docker-compos
 
 ## 10. Feasibility checks for M0 (BUILD_PLAN M0 task 10)
 
-These are recorded in `docs/DECISIONS.md`. The scripts are in `infra/feasibility/`.
+These are recorded in `docs/DECISIONS.md`. The scripts are in `backend/scripts/`.
 
 **a. Bedrock model.** Bedrock → Model access → request the model you choose, in **eu-west-2**.
 Do not use a cross-region inference profile that can route outside Europe without written
 approval in DECISIONS.md (SPEC §7.1). Then tell Claude Code the model ID; it runs
-`infra/feasibility/bedrock_check.py` (one small test call, streaming structured output, no
+a one-call check through `app/llm/gateway.py` (one small test call, streaming structured output, no
 police content).
 
 **b. SMS to Ghana.** New accounts are in the **SMS sandbox**: you can only text numbers you
@@ -249,7 +249,7 @@ verify first, and the default monthly SMS spend limit is very low (USD 1).
 - [ ] AWS End User Messaging SMS (Pinpoint SMS) console → Sandbox → add the three test
       numbers (MTN, Telecel, AT) and verify each with the code it receives.
 - [ ] Check country rules for Ghana (+233): whether a registered sender ID is needed.
-- [ ] Then run `infra/feasibility/sns_check.py` with the three numbers (passed on the command
+- [ ] Then run `backend/scripts/sns_check.py` (via `docker compose run --rm api python -m scripts.sns_check ...`) with the three numbers (passed on the command
       line, never saved). Record delivered / not delivered per network.
 - [ ] Before real invitations: request production access (leave the sandbox) and raise the
       monthly spend limit via a support case.

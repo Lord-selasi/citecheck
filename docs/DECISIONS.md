@@ -66,3 +66,10 @@ proposals awaiting the owner's OK.
 - 2026-12-06 — EC2 access by SSM Session Manager only (no SSH port, no key pair); IMDSv2 only, hop limit 2 so containers can use the instance role. No NAT gateway (EC2 in a public subnet behind a 443/80-only security group; RDS in private subnets reachable only from the EC2 security group); S3 gateway endpoint.
 - 2026-12-06 — Suggested sizes: EC2 `m7i.xlarge` (16 GB RAM for BGE-M3 + reranker on CPU), RDS `db.t4g.small` single-AZ; to be confirmed by M2 latency measurements (SPEC §7.4).
 - 2026-12-06 — Prod DB connections verify the RDS CA (`verify-full` with the regional RDS bundle mounted read-only) for both the api and Keycloak.
+
+## M0 feasibility checks (BUILD_PLAN M0 task 10)
+
+- 2026-12-06 — (a) Bedrock model enabled in eu-west-2 with streaming structured output: **PENDING owner input** (model ID). The check must go through `app/llm/gateway.py` (SPEC §7.1), which brings in `litellm`; it will be added and pinned (with `exclude-newer`, given LiteLLM's past PyPI supply-chain incident) when the model ID arrives. No call made yet; no spend.
+- 2026-12-06 — (b) SNS SMS to MTN, Telecel and AT in Ghana: **PENDING owner input** (three test numbers, verified in the SMS sandbox). Script ready: `backend/scripts/sns_check.py` (numbers only on the command line, masked in output, neutral text). Not run: it sends real SMS and needs the owner's go-ahead.
+- 2026-12-06 — (c) Domain registered: **NOT YET** (owner decision L). Local stack uses `localhost`; `WEBAUTHN_RP_ID` empty. This blocks passkeys (M3), not M1/M2.
+- 2026-12-06 — Operator scripts live in `backend/scripts/` (run inside the api container, which already has boto3), not `infra/feasibility/`.

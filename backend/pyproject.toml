@@ -50,11 +50,13 @@ ignore = []
 # PT012: tests open a transaction and expect the failure inside it, on purpose.
 "tests/**" = ["S101", "S105", "S106", "PT012", "PT018"]
 "migrations/**" = ["E501"]
+# Operator scripts print to the terminal by design.
+"scripts/**" = ["T201"]
 
 [tool.mypy]
 strict = true
 python_version = "3.12"
-files = ["app", "tests", "migrations"]
+files = ["app", "tests", "migrations", "scripts"]
 plugins = ["pydantic.mypy"]
 
 [[tool.mypy.overrides]]
