@@ -20,3 +20,7 @@ proposals awaiting the owner's OK.
 - 2026-12-06 — L: owner puts AWS credentials in `.env`; Bedrock model and SMS numbers to follow; domain not bought — use `localhost` in M0 and stop before anything fixes the passkey RP ID.
 
 ## Implementation decisions (M0)
+- 2026-12-06 — All Make targets run through Docker Compose (`-p citecheck`, `infra/docker-compose.yml`); GNU Make 3.81 compatible because macOS ships it.
+- 2026-12-06 — `make dev` creates `.env` from `.env.example` with random hex local passwords (`infra/local/init-env.sh`); never overwrites an existing `.env`.
+- 2026-12-06 — Secret scan: `zricethezav/gitleaks:v8.30.1` over git history and working tree; `.gitleaks.toml` allowlists only untracked local paths (`.env`, `data/`, caches).
+- 2026-12-06 — Targets not yet built (`ingest`, `eval`, `e2e`, `deploy`) exit 1 with the milestone that adds them, so nobody mistakes them for passing.

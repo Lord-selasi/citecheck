@@ -1,0 +1,13 @@
+# Default gitleaks rules, plus paths that are intentionally untracked local files.
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Untracked local-only files (ignored by git)"
+paths = [
+  '''^\.env$''',
+  '''(^|/)node_modules/''',
+  '''(^|/)\.venv/''',
+  '''^data/''',
+  '''(^|/)\.(mypy|ruff|pytest)_cache/''',
+]

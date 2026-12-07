@@ -1,0 +1,34 @@
+# Secrets: never committed (CLAUDE.md rule 6)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+
+# Source PDFs, page images, local object storage
+/data/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Node / PWA
+node_modules/
+pwa/dist/
+playwright-report/
+test-results/
+
+# Eval reports (contain document text)
+eval/reports/
+
+# OS / editors
+.DS_Store
+.idea/
+.vscode/

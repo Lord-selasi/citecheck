@@ -1,0 +1,61 @@
+# CiteCheck developer commands (CLAUDE.md). Everything runs in Docker; no host Python.
+# GNU Make 3.81 compatible (macOS default).
+
+SHELL := /bin/sh
+COMPOSE := docker compose --env-file .env -f infra/docker-compose.yml -p citecheck
+GITLEAKS_IMAGE := zricethezav/gitleaks:v8.30.1
+
+.PHONY: help env dev down logs migrate test lint ci secrets ingest eval e2e deploy
+
+help:
+	@echo "make dev | down | logs | migrate | test | lint | ci | secrets | ingest DOC=<path> | eval | e2e"
+
+env:
+	@sh infra/local/init-env.sh
+
+## Start the full local stack and wait until /readyz is green.
+dev: env
+	$(COMPOSE) up -d --build --wait
+	$(COMPOSE) run --rm --no-deps api python -m app.core.readycheck http://caddy/api/readyz
+
+down:
+	$(COMPOSE) down
+
+logs:
+	$(COMPOSE) logs -f --tail=100
+
+## Apply Alembic migrations as app_owner (the only role that may change schema).
+migrate: env
+	$(COMPOSE) up -d --wait postgres
+	$(COMPOSE) run --rm --no-deps api alembic upgrade head
+
+## Unit and integration tests. Integration tests use the citecheck_test database.
+test: env
+	$(COMPOSE) up -d --wait postgres redis
+	$(COMPOSE) run --rm --no-deps api pytest
+	$(COMPOSE) run --rm --no-deps models pytest
+	if [ -f pwa/package.json ]; then cd pwa && npm run test; fi
+
+lint: env
+	$(COMPOSE) run --rm --no-deps api sh -c "ruff check . && ruff format --check . && mypy"
+	$(COMPOSE) run --rm --no-deps models sh -c "ruff check . && ruff format --check . && mypy"
+	if [ -f pwa/package.json ]; then cd pwa && npm run lint && npx tsc --noEmit; fi
+
+## Secret scan of the full git history and the working tree (gitleaks in Docker).
+secrets:
+	docker run --rm -v "$(CURDIR):/repo" $(GITLEAKS_IMAGE) git /repo --redact --no-banner
+	docker run --rm -v "$(CURDIR):/repo" $(GITLEAKS_IMAGE) dir /repo --redact --no-banner
+
+ci: lint test secrets
+
+ingest:
+	@echo "make ingest arrives in M1 (BUILD_PLAN M1 task 11)." && exit 1
+
+eval:
+	@echo "make eval arrives in M2 (BUILD_PLAN M2 task 9)." && exit 1
+
+e2e:
+	@echo "make e2e arrives in M3 (Playwright, run with --trace off)." && exit 1
+
+deploy:
+	@echo "make deploy arrives with the production setup (SPEC §16)." && exit 1
