@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 from pydantic import BaseModel, ConfigDict
 
 from app.api import health
+from app.core.envelope import UxMessage
 from app.core.errors import ApiError
 from app.main import create_app
 
@@ -30,6 +31,14 @@ def app() -> FastAPI:
     async def conflict() -> None:
         raise ApiError(409, log_reason="test")
 
+    @app.get("/test/limited")
+    async def limited() -> None:
+        raise ApiError(429)
+
+    @app.get("/test/deactivated")
+    async def deactivated() -> None:
+        raise ApiError(403, message=UxMessage.DEACTIVATED)
+
     @app.get("/test/boom")
     async def boom() -> None:
         raise RuntimeError("SELECT secret FROM internal")
@@ -42,11 +51,24 @@ def client(app: FastAPI) -> TestClient:
     return TestClient(app, raise_server_exceptions=False)
 
 
-def assert_envelope(response_json: dict[str, object], code: str) -> None:
+UX_FIXED_MESSAGES = {
+    "That didn't work. Check your signal and try again.",
+    "Too many questions in a short time. Try again in a few minutes.",
+    "This account is no longer active. Contact your station administrator.",
+}
+
+
+def assert_envelope(
+    response_json: dict[str, object],
+    code: str,
+    message: str = "That didn't work. Check your signal and try again.",
+) -> None:
     error = response_json["error"]
     assert isinstance(error, dict)
     assert set(error) == {"code", "message", "request_id"}
     assert error["code"] == code
+    assert error["message"] == message
+    assert error["message"] in UX_FIXED_MESSAGES  # owner decision 2: UX.md §6.2 only
     uuid.UUID(str(error["request_id"]))
 
 
@@ -87,11 +109,38 @@ def test_api_error_maps_code(client: TestClient) -> None:
     assert_envelope(r.json(), "conflict")
 
 
-def test_unexpected_error_leaks_nothing(client: TestClient) -> None:
+def test_rate_limited_uses_ux_wording(client: TestClient) -> None:
+    r = client.get("/test/limited")
+    assert r.status_code == 429
+    assert_envelope(
+        r.json(), "rate_limited", "Too many questions in a short time. Try again in a few minutes."
+    )
+
+
+def test_deactivated_uses_ux_wording(client: TestClient) -> None:
+    r = client.get("/test/deactivated")
+    assert r.status_code == 403
+    assert_envelope(
+        r.json(),
+        "forbidden",
+        "This account is no longer active. Contact your station administrator.",
+    )
+
+
+def test_unexpected_error_leaks_nothing(
+    client: TestClient, capsys: pytest.CaptureFixture[str]
+) -> None:
     r = client.get("/test/boom")
     assert r.status_code == 500
     assert_envelope(r.json(), "internal")
-    assert "SELECT" not in r.text
+    for leak in ("SELECT", "Traceback", "RuntimeError", "File ", "boom"):
+        assert leak not in r.text
+    # The server log has the detail, under the same request_id the client received.
+    log = capsys.readouterr().out
+    assert '"event":"unhandled_exception"' in log
+    assert r.json()["error"]["request_id"] in log
+    assert "builtins.RuntimeError" in log
+    assert "in boom" in log  # the failing frame
 
 
 def test_body_over_16kb_rejected_by_declared_length(client: TestClient) -> None:

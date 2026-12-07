@@ -90,8 +90,9 @@ class RequestContextMiddleware:
                 # (e.g. a driver echoing a bad parameter), which must not reach logs.
                 log.error(
                     "unhandled_exception",
-                    exc_type=type(exc).__name__,
+                    exc_type=f"{type(exc).__module__}.{type(exc).__qualname__}",
                     frames=traceback.format_tb(exc.__traceback__),
+                    caused_by=_exception_chain(exc),
                 )
                 if status_holder["status"] == 0:
                     await _send_error(send, 500, request_id)
@@ -106,6 +107,21 @@ class RequestContextMiddleware:
             )
             structlog.contextvars.clear_contextvars()
             _request_id.reset(token)
+
+
+def _exception_chain(exc: BaseException) -> list[dict[str, object]]:
+    """Types and frames of chained causes (`raise ... from`, implicit context)."""
+    chain: list[dict[str, object]] = []
+    current = exc.__cause__ or exc.__context__
+    while current is not None and len(chain) < 5:
+        chain.append(
+            {
+                "exc_type": f"{type(current).__module__}.{type(current).__qualname__}",
+                "frames": traceback.format_tb(current.__traceback__),
+            }
+        )
+        current = current.__cause__ or current.__context__
+    return chain
 
 
 def _content_length(scope: Scope) -> int | None:

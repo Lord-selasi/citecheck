@@ -1,9 +1,11 @@
 """Error envelope body (SPEC §12): {"error": {"code", "message", "request_id"}}.
 
-Messages are fixed per code so no internal detail (SQL, stack, input echo) can reach the
-client. Detail goes to the log under the same request_id.
+The message is always fixed wording from docs/UX.md §6.2, so no internal detail (SQL,
+stack, input echo) can reach the client. Detail goes to the server log under the same
+request_id.
 """
 
+import enum
 from typing import Final
 
 import orjson
@@ -21,15 +23,19 @@ CODE_FOR_STATUS: Final[dict[int, str]] = {
     503: "degraded",
 }
 
-MESSAGES: Final[dict[str, str]] = {
-    "invalid_request": "The request is not valid.",
-    "unauthenticated": "Sign in again.",
-    "forbidden": "You do not have access to this.",
-    "not_found": "Not found.",
-    "conflict": "This conflicts with the current state.",
-    "rate_limited": "Too many requests. Try again later.",
-    "internal": "Unexpected error.",
-    "degraded": "Service temporarily unavailable.",
+
+class UxMessage(enum.StrEnum):
+    """Client-facing wording, copied exactly from docs/UX.md §6.2 (owner decision 2)."""
+
+    GENERIC_ERROR = "That didn't work. Check your signal and try again."
+    RATE_LIMITED = "Too many questions in a short time. Try again in a few minutes."
+    DEACTIVATED = "This account is no longer active. Contact your station administrator."
+
+
+# Default wording per code. Only UX.md text is ever sent; anything without its own UX
+# message gets the generic one.
+DEFAULT_MESSAGE: Final[dict[str, UxMessage]] = {
+    "rate_limited": UxMessage.RATE_LIMITED,
 }
 
 
@@ -41,9 +47,12 @@ def code_for(status_code: int) -> str:
     return "internal"
 
 
-def envelope(status_code: int, request_id: str | None) -> dict[str, dict[str, str | None]]:
+def envelope(
+    status_code: int, request_id: str | None, message: UxMessage | None = None
+) -> dict[str, dict[str, str | None]]:
     code = code_for(status_code)
-    return {"error": {"code": code, "message": MESSAGES[code], "request_id": request_id}}
+    text = message or DEFAULT_MESSAGE.get(code, UxMessage.GENERIC_ERROR)
+    return {"error": {"code": code, "message": text.value, "request_id": request_id}}
 
 
 def envelope_bytes(status_code: int, request_id: str | None) -> bytes:
