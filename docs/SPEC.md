@@ -281,7 +281,11 @@ CREATE POLICY chunk_read ON content.chunk AS RESTRICTIVE FOR SELECT USING (
 
 - **Shared rows (decision 4).** Only the platform-admin session helper sets
   `app.platform_admin`. Every write to a shared row needs a `platform_admin_write`
-  audit_event in the same transaction (checked at commit).
+  audit_event in the same transaction (checked at commit). Only holders of the separate
+  `platform_admin` role may open that session: the role is not tied to a tenant, cannot
+  be granted by `tenant_admin` or any app screen, is assigned only by a migration or an
+  owner-run CLI command, requires step-up authentication, and every session and write is
+  audited. The owner is the only holder (built in M1).
 - **Chunk status (decision 3).** Chunks are created `draft`. `chunk.status` changes only
   through a publish/approval decision: `app.decision_id` names a `content.approval` row
   written in the same transaction by the acting user, whose decision matches the
@@ -596,7 +600,8 @@ unauthenticated (401), forbidden (403), not_found (404), conflict (409), rate_li
 internal (500), degraded (503). `message` is always fixed wording from UX.md §6.2 ("Rate
 limited" for 429, "Deactivated" for an inactive account, otherwise "Generic error"); no
 stack trace or exception text ever reaches the client. Failure detail is written to the
-server log under the same `request_id` (owner decision 2).
+server log under the same `request_id`: exception type, traceback frames and cause chain,
+never the exception message (owner decision 2).
 
 ### 12.1 Officer
 
