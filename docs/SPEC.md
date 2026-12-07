@@ -264,16 +264,33 @@ SELECT set_config('app.user_id',   $2, true);
 
 -- missing_ok = true: an unset setting yields NULL/'' and the policy yields no rows
 -- instead of an error.
-CREATE POLICY chunk_read ON content.chunk FOR SELECT USING (
+-- Standard policies on every table (owner decisions B, C, 4):
+--   SELECT                 app.tenant_visible(tenant_id)
+--                          = context set AND (tenant_id IS NULL OR tenant_id = context)
+--   INSERT/UPDATE/DELETE   app.tenant_writable(tenant_id)
+--                          = context set AND (tenant_id = context
+--                            OR (tenant_id IS NULL AND app.platform_admin = 'true'))
+-- Shared national documents are therefore read-only to tenant sessions.
+
+CREATE POLICY chunk_read ON content.chunk AS RESTRICTIVE FOR SELECT USING (
   status = 'published'
-  AND current_setting('app.tenant_id', true) IS NOT NULL
-  AND current_setting('app.tenant_id', true) <> ''
-  AND (tenant_id IS NULL OR tenant_id = current_setting('app.tenant_id', true)::uuid)
+  OR (app.include_unpublished() AND tenant_id = app.current_tenant())  -- own drafts only
+  OR (app.platform_admin() AND tenant_id IS NULL)                      -- shared drafts
 );
--- the standard tenant_isolation policy on every other table is the same tenant check
--- (context set AND (tenant_id IS NULL OR tenant_id = context)); on NOT NULL tables the
--- IS NULL branch can never match.
 ```
+
+- **Shared rows (decision 4).** Only the platform-admin session helper sets
+  `app.platform_admin`. Every write to a shared row needs a `platform_admin_write`
+  audit_event in the same transaction (checked at commit).
+- **Chunk status (decision 3).** Chunks are created `draft`. `chunk.status` changes only
+  through a publish/approval decision: `app.decision_id` names a `content.approval` row
+  written in the same transaction by the acting user, whose decision matches the
+  transition (publish: draft→published, or published→superseded for older versions of
+  the same document; retire/withdraw: published→retired). Each publish/retire/withdraw
+  approval needs an audit_event in the same transaction. No job (no user) can change
+  chunk status. Approvals are immutable.
+- **Tenant lookup (decision 5).** Code → tenant id only through the SECURITY DEFINER
+  function `app.tenant_id_for_code(text)`; no role has BYPASSRLS.
 
 A request with no `app.tenant_id` set must see zero rows in every table, shared rows
 included (owner decision B; test this).
@@ -516,8 +533,9 @@ If the filter service fails → **fail closed**: reject with 503 and audit `pii_
 All output rendered in the PWA as text (no `dangerouslySetInnerHTML`). Source text shown as
 plain text with highlight offsets.
 
-Rate limits (Redis token bucket): 30 questions / 10 min and 120 / hour per user; 10 voice
-sessions / 10 min per user; global per-IP 300 req / min at Caddy.
+Rate limits (Redis token bucket, enforced in the api): 30 questions / 10 min and 120 / hour
+per user; 10 voice sessions / 10 min per user; global per-IP 300 req / min. Caddy enforces
+request body size limits and connection timeouts, not rate limits (owner decision 1).
 
 Security headers (Caddy): HSTS (1 year, includeSubDomains), CSP
 `default-src 'self'; connect-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; frame-ancestors 'none'`,
@@ -575,7 +593,10 @@ lowercase, collapse whitespace, strip trailing punctuation. Redis `maxmemory-pol
 Base `/v1`, JSON, `Authorization: Bearer`. Errors:
 `{"error":{"code":"...","message":"...","request_id":"..."}}`. Codes: invalid_request (400),
 unauthenticated (401), forbidden (403), not_found (404), conflict (409), rate_limited (429),
-degraded (503).
+internal (500), degraded (503). `message` is always fixed wording from UX.md §6.2 ("Rate
+limited" for 429, "Deactivated" for an inactive account, otherwise "Generic error"); no
+stack trace or exception text ever reaches the client. Failure detail is written to the
+server log under the same `request_id` (owner decision 2).
 
 ### 12.1 Officer
 
