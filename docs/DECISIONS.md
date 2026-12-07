@@ -33,3 +33,11 @@ proposals awaiting the owner's OK.
 - 2026-12-06 — Prod secrets: a boot script pulls Secrets Manager values into `/run/citecheck/secrets.env` (tmpfs, root-only, never on EBS) for `docker compose --env-file`; the app fetches the field key and audit signing key itself at runtime (M2/M5). Prod compose uses `ssl=verify-full` to RDS and the awslogs driver for CloudWatch.
 - 2026-12-06 — Redis runs without persistence (`--save '' --appendonly no`), `allkeys-lru`, password required, private network only.
 - 2026-12-06 — Locally `api`/`worker` read `.env` via `env_file`, so the local Postgres superuser password is visible inside those containers. Local only; prod env has no superuser credential.
+- 2026-12-06 — UUID v7 implemented in `app/core/ids.py` (RFC 9562 method 1, monotonic per process) rather than adding a dependency; Python 3.12 has no stdlib uuid7.
+- 2026-12-06 — Error envelope: fixed message per code so no internal detail reaches clients. SPEC §12 lists no 500 code; unexpected errors return 500 with code `internal`. **[owner to confirm]**
+- 2026-12-06 — Oversized JSON body (> 16 KB, declared or streamed) returns 400 `invalid_request` per SPEC §9.4 (not 413). FastAPI validation errors return 400 (not FastAPI's default 422) and log only field locations/types, never values.
+- 2026-12-06 — Request ID is always generated server-side (UUID v7) and returned as `X-Request-ID`; a client-supplied ID is ignored.
+- 2026-12-06 — Unhandled exceptions are logged as type + traceback frames only, without the exception message, because messages can echo user input.
+- 2026-12-06 — Log scrubber redacts known sensitive keys (question, transcript, answer, quote, text, tokens, otp, phone, password, secret) as a safety net behind SPEC §10.
+- 2026-12-06 — No `/docs`, `/redoc` or `/openapi.json` in any environment.
+- 2026-12-06 — `/readyz` returns `{"status","checks"}` with 200 or 503 (a health body, not the error envelope); each check has a 2 s timeout.
