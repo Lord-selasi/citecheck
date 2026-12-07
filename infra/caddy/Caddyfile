@@ -1,8 +1,19 @@
 # Edge proxy (SPEC §2.1, §9.4). Local: SITE_ADDRESS=localhost uses Caddy's internal CA.
 # Production: SITE_ADDRESS=<owner's domain> gets a Let's Encrypt certificate.
-# The coarse per-IP rate limit (SPEC §9.4) needs a Caddy plugin; see DECISIONS.md.
+# Rate limiting lives in the api (Redis token bucket), not here (owner decision 1,
+# 2026-12-07). Caddy keeps request body size limits and connection timeouts.
 {
 	admin off
+	servers {
+		timeouts {
+			# Slow-header and idle-connection abuse is cut off early.
+			read_header 10s
+			idle 2m
+			# Long enough for a 200 MB admin upload on a slow link.
+			read_body 5m
+			# No write timeout: SSE answers and voice replies stream for a while.
+		}
+	}
 }
 
 (app_headers) {
