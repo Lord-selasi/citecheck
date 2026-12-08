@@ -69,8 +69,11 @@ async def _privileges(owner: asyncpg.Connection, schemas: tuple[str, ...]) -> li
 async def test_no_update_delete_truncate_on_any_log_table(owner: asyncpg.Connection) -> None:
     rows = await _privileges(owner, ("activity", "audit"))
     assert rows
+    # query_log: column-level SELECT only (no original text); investigation_read: none.
+    special = {"activity.query_log", "activity.investigation_read"}
     for r in rows:
-        assert r["can_select"] and r["can_insert"], r["name"]
+        if r["name"] not in special:
+            assert r["can_select"] and r["can_insert"], r["name"]
         assert not r["can_update"], f"app_rw may UPDATE {r['name']}"
         assert not r["can_delete"], f"app_rw may DELETE {r['name']}"
         assert not r["can_truncate"], f"app_rw may TRUNCATE {r['name']}"

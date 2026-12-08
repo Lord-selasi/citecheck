@@ -44,9 +44,16 @@ ALL_TABLES = (
     "activity.eval_result",
     "activity.export_request",
     "activity.export_approval",
+    "activity.investigation_read",
     "audit.audit_event",
     "audit.audit_checkpoint",
 )
+
+# Tables app_rw cannot SELECT at all: reached only through SECURITY DEFINER functions.
+NO_APP_SELECT = ("activity.investigation_read",)
+
+# Placeholder ciphertext for the original question (real encryption arrives in M2).
+FAKE_CIPHERTEXT = b"\x01\x04key1" + b"\x00" * 12 + b"ciphertext"
 
 # Tables whose rows can be shared (tenant_id NULL) under a shared national document.
 SHARED_CAPABLE = (
@@ -257,9 +264,10 @@ async def build_world(owner: asyncpg.Connection, tenant_id: uuid.UUID) -> World:
         )
         await owner.execute(
             """INSERT INTO identity.role (id, tenant_id, name, permissions)
-               VALUES ($1, $2, 'tenant_admin', '{roles.assign,export.approve}')""",
+               VALUES ($1, $2, 'tenant_admin', $3)""",
             admin_role_id,
             tenant_id,
+            ["roles.assign", "export.approve", "audit.queries.read_original"],
         )
         await owner.execute(
             "INSERT INTO identity.user_role (user_id, role_id, bootstrap) VALUES ($1, $2, true)",
@@ -315,13 +323,14 @@ async def build_world(owner: asyncpg.Connection, tenant_id: uuid.UUID) -> World:
         )
         await owner.execute(
             """INSERT INTO activity.query_log (id, tenant_id, user_id, conversation_id,
-                 created_at, input_mode, question_masked, outcome)
-               VALUES ($1, $2, $3, $4, $5, 'text', 'masked question', 'answered')""",
+                 created_at, input_mode, question_masked, question_original_enc, outcome)
+               VALUES ($1, $2, $3, $4, $5, 'text', 'masked question', $6, 'answered')""",
             query_id,
             tenant_id,
             user_id,
             conversation_id,
             query_created_at,
+            FAKE_CIPHERTEXT,
         )
         await owner.execute(
             """INSERT INTO activity.answer_citation (id, query_id, query_created_at,
@@ -373,6 +382,15 @@ async def build_world(owner: asyncpg.Connection, tenant_id: uuid.UUID) -> World:
             admin_id,
         )
         await audit_row(owner, tenant_id, seq, "export_approved", "export", str(export_id))
+        # An investigation read by the admin (who also holds the auditor permission here).
+        await audit_row(owner, tenant_id, seq, "log_read_investigation", "query", str(query_id))
+        await owner.fetchval(
+            "SELECT activity.read_question_original($1, $2, $3, 'CASE-0001', $4)",
+            uuid7(),
+            query_id,
+            query_created_at,
+            "World fixture read for test coverage only",
+        )
         await owner.execute("SELECT set_config('app.user_id', $1, true)", str(user_id))
         await owner.execute(
             """INSERT INTO activity.eval_run (id, tenant_id, started_at, finished_at, trigger,

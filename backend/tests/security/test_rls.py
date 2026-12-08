@@ -8,7 +8,7 @@ import asyncpg
 import pytest
 
 from tests.conftest import new_tenant, set_tenant
-from tests.world import ALL_TABLES, SHARED_CAPABLE, World, build_world
+from tests.world import ALL_TABLES, NO_APP_SELECT, SHARED_CAPABLE, World, build_world
 
 pytestmark = pytest.mark.integration
 
@@ -19,6 +19,17 @@ async def world(owner: asyncpg.Connection) -> World:
 
 
 async def count(conn: asyncpg.Connection, table: str) -> int:
+    """Rows the connection can see. Tables app_rw may not SELECT at all count as 0 for
+    app_rw, after checking the refusal really happens."""
+    if table in NO_APP_SELECT and await conn.fetchval("SELECT current_user") == "app_rw":
+        async with conn.transaction():
+            await conn.execute("SAVEPOINT probe")
+            try:
+                await conn.fetchval(f"SELECT count(*) FROM {table}")  # noqa: S608
+            except asyncpg.InsufficientPrivilegeError:
+                await conn.execute("ROLLBACK TO SAVEPOINT probe")
+                return 0
+        raise AssertionError(f"app_rw can read {table}")
     value = await conn.fetchval(f"SELECT count(*) FROM {table}")  # noqa: S608 (fixed list)
     assert isinstance(value, int)
     return value
