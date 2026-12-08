@@ -241,6 +241,7 @@ async def build_world(owner: asyncpg.Connection, tenant_id: uuid.UUID) -> World:
         await owner.execute(
             "INSERT INTO identity.user_role (user_id, role_id) VALUES ($1, $2)", user_id, role_id
         )
+        await audit_row(owner, tenant_id, seq, "role_change", "user_role", f"{user_id}:{role_id}")
         await owner.execute(
             """INSERT INTO identity.invitation (id, tenant_id, service_number, phone_hmac,
                  token_hash, otp_hash, expires_at)
