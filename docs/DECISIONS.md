@@ -87,3 +87,9 @@ proposals awaiting the owner's OK (none open at 2026-12-07 except where noted).
 - 2026-12-06 — (b) SNS SMS to MTN, Telecel and AT in Ghana: **PENDING owner input** (three test numbers, verified in the SMS sandbox). Script ready: `backend/scripts/sns_check.py` (numbers only on the command line, masked in output, neutral text). Not run: it sends real SMS and needs the owner's go-ahead.
 - 2026-12-06 — (c) Domain registered: **NOT YET** (owner decision L). Local stack uses `localhost`; `WEBAUTHN_RP_ID` empty. This blocks passkeys (M3), not M1/M2.
 - 2026-12-06 — Operator scripts live in `backend/scripts/` (run inside the api container, which already has boto3), not `infra/feasibility/`.
+
+## M0 sign-off and M1 start (2026-12-08)
+
+- 2026-12-08 — M0 approved by the owner, with acceptance item 7 carried forward: feasibility (a) Bedrock and (b) SMS must pass before M2 starts; (c) domain before M3 starts.
+- 2026-12-08 — platform_admin permissions approved as proposed: platform.session.open, shared_documents.upload, shared_documents.review, shared_documents.correct_ocr, shared_documents.decide. With one holder (the owner) there is no second reviewer for shared national documents: accepted for the prototype; **a second platform_admin is required before the pilot.**
+- 2026-12-08 — Owner's permission changes are early M1 tasks, committed as `M1.0a`–`M1.0e` (before BUILD_PLAN M1 task 1): (a) no self-grant + second tenant_admin confirms auditor/tenant_admin grants; (b) export requester ≠ approver in the database; (c) case reference + written reason for every original-question read, monthly report; (d) stats aggregates with counts below 5 suppressed; (e) uploader cannot publish, in the database.
