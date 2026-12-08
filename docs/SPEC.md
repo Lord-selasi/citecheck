@@ -192,7 +192,7 @@ IDs: UUID v7 generated in the app. Times: `timestamptz` UTC. Enums as PostgreSQL
 | --- | --- | --- |
 | `tenant` | id, code (unique), name, status, settings jsonb, created_at | Seed one: GPS |
 | `document` | id, tenant_id (null = shared national doc), title, short_title, doc_type, issuing_body, classification, status, edition_label, edition_date, created_by, approved_by, created_at | `(tenant_id, short_title)` unique. `status` is derived from its versions (maintained by trigger; rules confirmed in M1) |
-| `document_version` | id, document_id, tenant_id, status (doc_status), version_label, effective_from, effective_to, source_s3_key, sha256, page_count, ocr_used, ocr_mean_confidence, published_at, superseded_by | sha256 unique per document. **Status lives here** (owner decision J); publishing a new version sets the previous published version to `superseded` |
+| `document_version` | id, document_id, tenant_id, status (doc_status), version_label, effective_from, effective_to, source_s3_key, sha256, page_count, ocr_used, ocr_mean_confidence, published_at, superseded_by, uploaded_by (M1.0e: acting user; cannot publish own tenant version) | sha256 unique per document. **Status lives here** (owner decision J); publishing a new version sets the previous published version to `superseded` |
 | `page` | id, version_id, tenant_id, page_no, image_s3_key, has_text_layer, ocr_engine, ocr_confidence, reviewed_by, reviewed_at | One row per page |
 | `section` | id, version_id, tenant_id, parent_id, path, number, heading, ordinal, page_start, page_end | `(version_id, path)` unique |
 | `chunk` | id, version_id, section_id, tenant_id, classification, status, text, heading_path, token_count, page_start, page_end, char_start, char_end, embedding vector(1024), sparse jsonb, embedding_model, tsv tsvector | HNSW on embedding (cosine); GIN on tsv; btree (tenant_id, status) |
@@ -215,7 +215,7 @@ one indexed predicate. When a new version is published, the old version's chunks
 | --- | --- | --- |
 | `app_user` | id, tenant_id, idp_subject (Keycloak sub, unique), service_number, display_name, rank, unit_id, status, phone_hmac, created_at, activated_at, deactivated_at, deactivated_reason | `(tenant_id, service_number)` unique |
 | `unit` | id, tenant_id, parent_id, name, level, region | |
-| `role` / `user_role` | role: id, tenant_id, name, permissions text[]; user_role: user_id, role_id, tenant_id, scope_unit_id, granted_by, granted_at, expires_at | Roles: officer, supervisor, curator, auditor, tenant_admin |
+| `role` / `user_role` | role: id, tenant_id, name, permissions text[]; user_role: user_id, role_id, tenant_id, scope_unit_id, granted_by, granted_at, expires_at, confirmed_by, confirmed_at, bootstrap | Roles: officer, supervisor, curator, auditor, tenant_admin. M1.0a: no self-grant; auditor/tenant_admin grants inactive until a second tenant_admin confirms; bootstrap grants only by owner-run migration/CLI; every grant, confirmation and revocation audited (`role_change`). platform_admin is a separate, tenant-less role (built in M1) |
 | `invitation` | id, tenant_id, service_number, phone_hmac, token_hash, otp_hash, expires_at, used_at, attempts, issued_by, created_at | Single use, 48 h, max 5 attempts |
 | `device` | id, user_id, tenant_id, label, platform, credential_id, first_seen, last_seen, revoked_at, revoked_by | |
 
@@ -229,9 +229,14 @@ one indexed predicate. When a new version is published, the old version's chunks
 | `feedback` | id, query_id, query_created_at, tenant_id, user_id, rating, comment, created_at | Composite FK `(query_id, query_created_at)` → `query_log`. Append-only; review status lives in `feedback_review` |
 | `feedback_review` | id, feedback_id, tenant_id, status, reviewed_by, error_code, resolution, created_at | **Append-only** (owner decision A): every status change is a new row; the current status is the latest row per `feedback_id` |
 | `offline_event` | id, tenant_id, user_id, device_id, occurred_at, uploaded_at, kind (search, open_section), payload_masked jsonb | Offline activity uploaded on reconnect |
+| `export_request` | id, tenant_id, requested_by, scope jsonb, reason, case_reference, created_at | M1.0b. Append-only. Requester = acting user with `export.request`; audited (`export_requested`) |
+| `export_approval` | id, export_id (unique), tenant_id, approved_by, decision (approve, reject), note, created_at | M1.0b. Append-only. Approver = acting user with `export.approve`, **≠ requester (enforced in the database)**; audited (`export_approved` / `export_rejected`) |
+| `investigation_read` | id, tenant_id, auditor_id, query_id, query_created_at, case_reference, reason, read_at | M1.0c. Written only by `activity.read_question_original()`; case reference and written reason required; audited (`log_read_investigation`); no direct app access; monthly report via `activity.investigation_report(month)` for tenant_admin |
 | `eval_run` | id, tenant_id, started_at, finished_at, trigger (manual, release, document_change), corpus_version, model_versions jsonb, prompt_version, settings jsonb, passed bool, report_s3_key | One per `make eval`. Append-only: written once, when the run finishes |
 | `eval_result` | run_id, tenant_id, set_name, question_id, metric, value real, detail jsonb | One row per question per metric |
 
+`question_original_enc` is not readable by the app role (column privilege, M1.0c); the
+only read path is `activity.read_question_original()`.
 `question_original_enc` is encrypted with AES-GCM using a data key from Secrets Manager.
 The key id travels inside the bytea (owner decision G): `version (1 byte) ‖ key-id length
 (1 byte) ‖ key id (UTF-8) ‖ nonce (12 bytes) ‖ ciphertext+tag`. Only the audit
@@ -566,8 +571,12 @@ publish, Secrets Manager read for named secrets).
 - Reading another user's query text: only role `auditor`, endpoint
   `POST /v1/audit/queries/search` with mandatory `case_reference` and `reason`; returns
   masked text; `GET /v1/audit/queries/{id}/original` decrypts the original and writes
-  `log_read_investigation` audit event. Supervisors get aggregates only
-  (`GET /v1/admin/stats` — counts, topics, refusal rates by unit; no text).
+  `log_read_investigation` audit event. Every original read needs a case reference and a
+  written reason and appears in a monthly report for tenant_admin (M1.0c). Supervisors get
+  aggregates only (`GET /v1/admin/stats` — counts, topics, refusal rates by unit; no
+  text). Every published count below 5 is suppressed, with secondary suppression so a
+  hidden count cannot be recovered from a total; rates are shown only when both parts are
+  ≥ 5 (M1.0d, `app/stats/suppression.py`).
 - Officers see their own history for 30 days.
 - Nightly `audit_checkpoint` job; weekly chain verification job; any break → alert.
 - Retention placeholder: 7 years for query_log and audit (config), 12 months for app logs.
