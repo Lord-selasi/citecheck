@@ -156,6 +156,7 @@ async def _document_tree(
     seq: AuditSeq,
     user_id: uuid.UUID,
     short_title: str,
+    uploader_id: uuid.UUID,
 ) -> tuple[uuid.UUID, uuid.UUID, uuid.UUID, uuid.UUID]:
     """Document, version, page, section, one published chunk and one draft chunk."""
     doc_id, version_id, page_id, section_id = (uuid7() for _ in range(4))
@@ -171,11 +172,12 @@ async def _document_tree(
     )
     # Children omit tenant_id: the trigger copies it from the parent (decision C).
     await conn.execute(
-        """INSERT INTO content.document_version (id, document_id, version_label, sha256)
-           VALUES ($1, $2, 'v1', $3)""",
+        """INSERT INTO content.document_version (id, document_id, version_label, sha256,
+             uploaded_by) VALUES ($1, $2, 'v1', $3, $4)""",
         version_id,
         doc_id,
         hashlib.sha256(version_id.bytes).hexdigest(),
+        uploader_id,
     )
     await conn.execute(
         "INSERT INTO content.page (id, version_id, page_no) VALUES ($1, $2, 1)",
@@ -293,7 +295,7 @@ async def build_world(owner: asyncpg.Connection, tenant_id: uuid.UUID) -> World:
             user_id,
         )
         doc_id, version_id, chunk_id, draft_chunk_id = await _document_tree(
-            owner, tenant_id, tenant_id, seq, user_id, f"Handbook {tag}"
+            owner, tenant_id, tenant_id, seq, user_id, f"Handbook {tag}", admin_id
         )
         await owner.execute(
             """INSERT INTO content.corpus_version (id, tenant_id, number, reason)
@@ -415,7 +417,7 @@ async def build_world(owner: asyncpg.Connection, tenant_id: uuid.UUID) -> World:
         await owner.execute("SELECT set_config('app.platform_admin', 'true', true)")
         await audit_row(owner, tenant_id, seq, "platform_admin_write")
         shared_doc, shared_version, shared_chunk, shared_draft = await _document_tree(
-            owner, None, tenant_id, seq, user_id, f"Shared Act {tag}"
+            owner, None, tenant_id, seq, user_id, f"Shared Act {tag}", admin_id
         )
     return World(
         tenant_id=tenant_id,
