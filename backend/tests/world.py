@@ -42,6 +42,8 @@ ALL_TABLES = (
     "activity.offline_event",
     "activity.eval_run",
     "activity.eval_result",
+    "activity.export_request",
+    "activity.export_approval",
     "audit.audit_event",
     "audit.audit_checkpoint",
 )
@@ -64,6 +66,7 @@ SHARED_CAPABLE = (
 class World:
     tenant_id: uuid.UUID
     user_id: uuid.UUID
+    admin_id: uuid.UUID
     document_id: uuid.UUID
     version_id: uuid.UUID
     chunk_id: uuid.UUID
@@ -234,7 +237,7 @@ async def build_world(owner: asyncpg.Connection, tenant_id: uuid.UUID) -> World:
         )
         await owner.execute(
             """INSERT INTO identity.role (id, tenant_id, name, permissions)
-               VALUES ($1, $2, 'officer', '{ask}')""",
+               VALUES ($1, $2, 'officer', '{ask,export.request}')""",
             role_id,
             tenant_id,
         )
@@ -242,6 +245,30 @@ async def build_world(owner: asyncpg.Connection, tenant_id: uuid.UUID) -> World:
             "INSERT INTO identity.user_role (user_id, role_id) VALUES ($1, $2)", user_id, role_id
         )
         await audit_row(owner, tenant_id, seq, "role_change", "user_role", f"{user_id}:{role_id}")
+        # A second person, so four-eyes rules (exports, publishing) can be satisfied.
+        admin_id, admin_role_id = uuid7(), uuid7()
+        await owner.execute(
+            """INSERT INTO identity.app_user (id, tenant_id, service_number, display_name,
+                 unit_id, status) VALUES ($1, $2, $3, 'Test Admin', $4, 'active')""",
+            admin_id,
+            tenant_id,
+            f"SA{tag}",
+            unit_id,
+        )
+        await owner.execute(
+            """INSERT INTO identity.role (id, tenant_id, name, permissions)
+               VALUES ($1, $2, 'tenant_admin', '{roles.assign,export.approve}')""",
+            admin_role_id,
+            tenant_id,
+        )
+        await owner.execute(
+            "INSERT INTO identity.user_role (user_id, role_id, bootstrap) VALUES ($1, $2, true)",
+            admin_id,
+            admin_role_id,
+        )
+        await audit_row(
+            owner, tenant_id, seq, "role_change", "user_role", f"{admin_id}:{admin_role_id}"
+        )
         await owner.execute(
             """INSERT INTO identity.invitation (id, tenant_id, service_number, phone_hmac,
                  token_hash, otp_hash, expires_at)
@@ -328,6 +355,25 @@ async def build_world(owner: asyncpg.Connection, tenant_id: uuid.UUID) -> World:
             tenant_id,
             user_id,
         )
+        export_id = uuid7()
+        await owner.execute(
+            """INSERT INTO activity.export_request (id, tenant_id, requested_by, scope, reason)
+               VALUES ($1, $2, $3, '{"kind": "test"}', 'Test export for the world fixture')""",
+            export_id,
+            tenant_id,
+            user_id,
+        )
+        await audit_row(owner, tenant_id, seq, "export_requested", "export", str(export_id))
+        await owner.execute("SELECT set_config('app.user_id', $1, true)", str(admin_id))
+        await owner.execute(
+            """INSERT INTO activity.export_approval (id, export_id, approved_by, decision)
+               VALUES ($1, $2, $3, 'approve')""",
+            uuid7(),
+            export_id,
+            admin_id,
+        )
+        await audit_row(owner, tenant_id, seq, "export_approved", "export", str(export_id))
+        await owner.execute("SELECT set_config('app.user_id', $1, true)", str(user_id))
         await owner.execute(
             """INSERT INTO activity.eval_run (id, tenant_id, started_at, finished_at, trigger,
                  passed) VALUES ($1, $2, now(), now(), 'manual', true)""",
@@ -356,6 +402,7 @@ async def build_world(owner: asyncpg.Connection, tenant_id: uuid.UUID) -> World:
     return World(
         tenant_id=tenant_id,
         user_id=user_id,
+        admin_id=admin_id,
         document_id=doc_id,
         version_id=version_id,
         chunk_id=chunk_id,
