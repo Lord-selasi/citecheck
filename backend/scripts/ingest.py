@@ -1,0 +1,99 @@
+"""`make ingest DOC=<pdf> META=<metadata.json> UPLOADER=<service number>` (BUILD_PLAN M1.11).
+
+Runs the same registration and job steps as the worker, for one PDF, in the configured
+tenant. The uploader must be an active user holding documents.upload; the database still
+enforces every rule (uploaded_by = acting user, audience, audit). Prints counts only:
+never document text, never exception messages (owner decision 2).
+"""
+
+import argparse
+import asyncio
+import sys
+import uuid
+from pathlib import Path
+
+from pydantic import ValidationError
+from sqlalchemy import text
+
+from app.core.config import get_settings
+from app.core.db import SystemJob, TenantContext, dispose_engine, system_session, tenant_session
+from app.ingest.job import JobStateError, run_page_split
+from app.ingest.register import DocumentMetadata, UploadNotAllowedError, register_upload
+from app.ingest.scan import PdfRejectedError
+from app.storage import build_storage
+
+EXIT_REJECTED = 2
+EXIT_NOT_ALLOWED = 3
+EXIT_JOB_FAILED = 4
+
+
+async def _uploader(service_number: str) -> tuple[uuid.UUID, uuid.UUID | None]:
+    async with system_session(SystemJob.INGESTION) as session:
+        row = (
+            await session.execute(
+                text(
+                    "SELECT app.current_tenant(), (SELECT id FROM identity.app_user "
+                    "WHERE service_number = :sn AND status = 'active')"
+                ),
+                {"sn": service_number},
+            )
+        ).one()
+    return row[0], row[1]
+
+
+async def run(doc: Path, meta: Path, service_number: str) -> int:
+    try:
+        metadata = DocumentMetadata.model_validate_json(await asyncio.to_thread(meta.read_bytes))
+    except ValidationError as exc:
+        for error in exc.errors(include_input=False, include_url=False):
+            field = ".".join(str(p) for p in error["loc"]) or "(metadata)"
+            print(f"metadata: {field}: {error['msg']}", file=sys.stderr)
+        return EXIT_REJECTED
+    data = await asyncio.to_thread(doc.read_bytes)
+    storage = build_storage(get_settings())
+    try:
+        tenant_id, uploader_id = await _uploader(service_number)
+        if uploader_id is None:
+            print("uploader: no active user with that service number", file=sys.stderr)
+            return EXIT_NOT_ALLOWED
+        ctx = TenantContext(tenant_id=tenant_id, user_id=uploader_id)
+        async with tenant_session(ctx) as session:
+            reg = await register_upload(
+                session, storage, uploader_id=uploader_id, metadata=metadata, data=data
+            )
+        print(
+            f"{'already registered' if reg.duplicate else 'registered'}: "
+            f"document {reg.document_id} version {reg.version_id} job {reg.job_id} "
+            f"({reg.page_count} pages, sha256 {reg.sha256[:12]}…)"
+        )
+        result = await run_page_split(storage, reg.job_id)
+        print(
+            f"page split: {result.pages} pages ({result.text_pages} with text layer, "
+            f"{result.scanned_pages} need OCR), {result.newly_stored} newly stored"
+        )
+        return 0
+    except PdfRejectedError as exc:
+        print(f"rejected: {exc}", file=sys.stderr)
+        return EXIT_REJECTED
+    except UploadNotAllowedError:
+        print("uploader: not allowed to upload documents", file=sys.stderr)
+        return EXIT_NOT_ALLOWED
+    except JobStateError as exc:
+        # JobStateError text is our own fixed wording (status or failure code).
+        print(f"job: {exc}", file=sys.stderr)
+        return EXIT_JOB_FAILED
+    finally:
+        await dispose_engine()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--doc", type=Path, required=True)
+    parser.add_argument("--meta", type=Path, required=True)
+    parser.add_argument("--uploader", required=True, help="service number of the uploader")
+    args = parser.parse_args()
+    return asyncio.run(run(args.doc, args.meta, args.uploader))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
