@@ -46,16 +46,22 @@ def metadata(**overrides: object) -> DocumentMetadata:
 async def grant(
     owner: asyncpg.Connection, tenant: uuid.UUID, user: uuid.UUID, permissions: list[str]
 ) -> None:
-    role_id = uuid.uuid4()
+    """Give `user` the curator role (created with `permissions` if the tenant lacks one)."""
     async with owner.transaction():
         await set_tenant(owner, tenant)
-        await owner.execute(
-            "INSERT INTO identity.role (id, tenant_id, name, permissions) "
-            "VALUES ($1, $2, 'curator', $3)",
-            role_id,
-            tenant,
-            permissions,
+        # Reuse the tenant's curator role (GPS has the seeded one); role names are fixed.
+        role_id = await owner.fetchval(
+            "SELECT id FROM identity.role WHERE tenant_id = $1 AND name = 'curator'", tenant
         )
+        if role_id is None:
+            role_id = uuid.uuid4()
+            await owner.execute(
+                "INSERT INTO identity.role (id, tenant_id, name, permissions) "
+                "VALUES ($1, $2, 'curator', $3)",
+                role_id,
+                tenant,
+                permissions,
+            )
         await owner.execute(
             "INSERT INTO identity.user_role (user_id, role_id) VALUES ($1, $2)", user, role_id
         )

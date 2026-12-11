@@ -65,3 +65,22 @@ def scanned_pdf(lines: list[str]) -> bytes:
     buffer = io.BytesIO()
     image.save(buffer, format="PDF", resolution=150)
     return buffer.getvalue()
+
+
+def merge_pdfs(*parts: bytes) -> bytes:
+    """Concatenate PDFs (e.g. text pages and a scanned page) with pdfium."""
+    import pypdfium2 as pdfium
+
+    merged = pdfium.PdfDocument.new()
+    try:
+        for part in parts:
+            source = pdfium.PdfDocument(part)
+            try:
+                merged.import_pages(source)
+            finally:
+                source.close()
+        buffer = io.BytesIO()
+        merged.save(buffer)
+        return buffer.getvalue()
+    finally:
+        merged.close()
