@@ -10,6 +10,10 @@ ENV UV_PROJECT_ENVIRONMENT=/opt/venv \
     PATH=/opt/venv/bin:$PATH \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
+# wamerican: /usr/share/dict/words for the text-layer dictionary check (SPEC §6 step 3).
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends wamerican \
+ && rm -rf /var/lib/apt/lists/*
 WORKDIR /srv
 COPY pyproject.toml uv.lock ./
 

@@ -24,6 +24,9 @@ dependencies = [
   # Exact pin, reviewed 2026-12-07 (docs/DECISIONS.md): PyPI trusted-publisher attestation,
   # not yanked, >= 2 weeks old. Bump only after the same review.
   "litellm==1.108.15",
+  # Ingestion (SPEC §3): page rendering/text layer, page images.
+  "pypdfium2>=4.30",
+  "pillow>=11.0",
 ]
 
 [dependency-groups]
@@ -73,3 +76,8 @@ asyncio_default_test_loop_scope = "session"
 testpaths = ["tests"]
 addopts = "-ra --strict-markers"
 markers = ["integration: needs Postgres/Redis from docker compose"]
+
+[[tool.mypy.overrides]]
+# pypdfium2 ships no type information; its values are checked at the call sites.
+module = ["pypdfium2", "pypdfium2.*"]
+ignore_missing_imports = true
