@@ -49,11 +49,16 @@ class AuditAction(enum.StrEnum):
     LOG_READ_INVESTIGATION = "log_read_investigation"
     EXPORT_REQUESTED = "export_requested"
     EXPORT_APPROVED = "export_approved"
+    EXPORT_REJECTED = "export_rejected"
     CONFIG_CHANGE = "config_change"
     PII_FILTER_FAILURE = "pii_filter_failure"
     VALIDATION_FAILURE_BURST = "validation_failure_burst"
     # Owner decision 4 (2026-12-07): every write to a shared national document.
     PLATFORM_ADMIN_WRITE = "platform_admin_write"
+    # Owner rules 3 and 11 (2026-12-11): who may read a document, and unit/clearance moves.
+    AUDIENCE_CHANGE = "audience_change"
+    UNIT_TRANSFER = "unit_transfer"
+    CLEARANCE_CHANGE = "clearance_change"
 
 
 class AuditDetailError(ValueError):

@@ -1,6 +1,7 @@
 """Audit chain against Postgres (M0 acceptance: altering one audit row is detected)."""
 
 import asyncio
+import re
 import uuid
 
 import asyncpg
@@ -122,3 +123,13 @@ async def test_append_requires_tenant_context(owner: asyncpg.Connection) -> None
     async with db._sessionmaker()() as session, session.begin():
         with pytest.raises(MissingTenantContextError):
             await append_audit_event(session, action=AuditAction.LOGIN)
+
+
+async def test_audit_action_enum_matches_database(owner: asyncpg.Connection) -> None:
+    """The Python enum and the audit_event CHECK constraint list the same actions."""
+    definition = await owner.fetchval(
+        "SELECT pg_get_constraintdef(oid) FROM pg_constraint "
+        "WHERE conname = 'audit_event_action_check'"
+    )
+    in_database = set(re.findall(r"'([a-z_]+)'::text", definition))
+    assert in_database == {a.value for a in AuditAction}
