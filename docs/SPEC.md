@@ -21,8 +21,12 @@ code `GPS`). The data model is multi-tenant from day one; only one tenant is cre
 police have confirmed they are public documents. Sensitive operational documents are
 excluded by the owner before ingestion.
 
-**Access rule:** the Police Service has no clearance levels. Any user whose account is
-`active` may read every published police document. Access control = account status.
+**Access rule (owner rules 3, 10, 11; 2026-12-11):** an `active` user reads a published
+document of their tenant (or a shared national document) when its classification is at or
+below the user's clearance **and** its audience is the whole tenant, or the user's unit is
+inside the subtree of the document's audience unit. GPS documents default to audience =
+tenant (all police) and classification `public`; curators may make a document unit-only.
+Unit-only documents never leak (§7.7). A unit transfer ends access at once (§9.2a).
 
 **Not in the prototype:** other agencies, Kubernetes, second region, Vault, self-hosted
 LLM, local languages, HR system integration (an admin endpoint stands in), native app.
@@ -184,14 +188,15 @@ IDs: UUID v7 generated in the app. Times: `timestamptz` UTC. Enums as PostgreSQL
 - `outcome`: answered, partial, refused, blocked, degraded, error
 - `input_mode`: text, voice
 - `user_status`: invited, active, suspended, deactivated
-- `classification`: public, restricted, confidential (kept for other agencies; all GPS docs `public`)
+- `classification`: public, restricted, confidential (ordered; compared with `app_user.clearance`)
+- `audience`: tenant, unit_subtree
 
 ### 5.2 content
 
 | Table | Columns (key ones) | Notes |
 | --- | --- | --- |
 | `tenant` | id, code (unique), name, status, settings jsonb, created_at | Seed one: GPS |
-| `document` | id, tenant_id (null = shared national doc), title, short_title, doc_type, issuing_body, classification, status, edition_label, edition_date, created_by, approved_by, created_at | `(tenant_id, short_title)` unique. `status` is derived from its versions (maintained by trigger; rules confirmed in M1) |
+| `document` | id, tenant_id (null = shared national doc), title, short_title, doc_type, issuing_body, classification, audience (default tenant), audience_unit_id, status, edition_label, edition_date, created_by, approved_by, created_at | `(tenant_id, short_title)` unique. audience_unit_id set iff audience = unit_subtree, same tenant; shared docs are always audience = tenant. Changing audience or classification needs `documents.decide` and an `audience_change` audit_event (M1.0g). `status` is derived from its versions (maintained by trigger; rules confirmed in M1) |
 | `document_version` | id, document_id, tenant_id, status (doc_status), version_label, effective_from, effective_to, source_s3_key, sha256, page_count, ocr_used, ocr_mean_confidence, published_at, superseded_by, uploaded_by (M1.0e: acting user; cannot publish own tenant version) | sha256 unique per document. **Status lives here** (owner decision J); publishing a new version sets the previous published version to `superseded` |
 | `page` | id, version_id, tenant_id, page_no, image_s3_key, has_text_layer, ocr_engine, ocr_confidence, reviewed_by, reviewed_at | One row per page |
 | `section` | id, version_id, tenant_id, parent_id, path, number, heading, ordinal, page_start, page_end | `(version_id, path)` unique |
@@ -204,16 +209,16 @@ IDs: UUID v7 generated in the app. Times: `timestamptz` UTC. Enums as PostgreSQL
 | `abbreviation` | id, tenant_id, short_form, expansion, created_by | Used by query rewrite (§7.2). Seed: CID, OCC, DCOP, MTTD, IGP; owner extends |
 | `stt_vocabulary` | id, tenant_id, term, spoken_forms text[], category (rank, place, act, acronym, name) | Speech-to-text hints (§8) |
 
-`chunk.status` is copied from its `document_version.status` and `chunk.classification`
-from the document, by a trigger on publish/supersede/retire, so the retrieval filter is
-one indexed predicate. When a new version is published, the old version's chunks become
+`chunk.status` is copied from its `document_version.status` by the publish/supersede/retire
+decision. Classification and audience are **not** copied: they are read from the document
+through RLS (M1.0g), so an audience change applies to every chunk at once and cannot drift. When a new version is published, the old version's chunks become
 `superseded` (details confirmed in M1).
 
 ### 5.3 identity
 
 | Table | Columns | Notes |
 | --- | --- | --- |
-| `app_user` | id, tenant_id, idp_subject (Keycloak sub, unique), service_number, display_name, rank, unit_id, status, phone_hmac, created_at, activated_at, deactivated_at, deactivated_reason | `(tenant_id, service_number)` unique |
+| `app_user` | id, tenant_id, idp_subject (Keycloak sub, unique), service_number, display_name, rank, unit_id, clearance (classification, default public), access_epoch int, status, phone_hmac, created_at, activated_at, deactivated_at, deactivated_reason | `(tenant_id, service_number)` unique. New users start `public`. unit_id/clearance change: by a user with `roles.assign` (never themselves) or, for unit only, the HR roster job; audited (`unit_transfer` / `clearance_change`); bumps `access_epoch` (set only by the database) |
 | `unit` | id, tenant_id, parent_id, name, level, region | |
 | `role` / `user_role` | role: id, tenant_id, name, permissions text[]; user_role: user_id, role_id, tenant_id, scope_unit_id, granted_by, granted_at, expires_at, confirmed_by, confirmed_at, bootstrap | Roles: officer, supervisor, curator, auditor, tenant_admin. M1.0a: no self-grant; auditor/tenant_admin grants inactive until a second tenant_admin confirms; bootstrap grants only by owner-run migration/CLI; every grant, confirmation and revocation audited (`role_change`). platform_admin is a separate, tenant-less role (built in M1) |
 | `invitation` | id, tenant_id, service_number, phone_hmac, token_hash, otp_hash, expires_at, used_at, attempts, issued_by, created_at | Single use, 48 h, max 5 attempts |
@@ -252,7 +257,8 @@ The key id travels inside the bytea (owner decision G): `version (1 byte) ‖ ke
 Audit actions (minimum): login, login_failed, invite_created, invite_redeemed, device_registered,
 device_revoked, user_deactivated, view_source, view_page_image, upload, approve, publish,
 retire, withdraw, role_change, log_read_investigation, export_requested, export_approved,
-config_change, pii_filter_failure, validation_failure_burst.
+config_change, pii_filter_failure, validation_failure_burst, platform_admin_write,
+export_rejected, audience_change, unit_transfer, clearance_change.
 
 ### 5.6 Database roles and RLS
 
@@ -298,6 +304,15 @@ CREATE POLICY chunk_read ON content.chunk AS RESTRICTIVE FOR SELECT USING (
   the same document; retire/withdraw: published→retired). Each publish/retire/withdraw
   approval needs an audit_event in the same transaction. No job (no user) can change
   chunk status. Approvals are immutable.
+- **Audience and clearance (owner rules 3, 10; M1.0g).** RESTRICTIVE `document_access`
+  policy on `document`: `classification <= app.reader_clearance() AND (audience_unit_id IS
+  NULL OR audience_unit_id = ANY(app.reader_unit_path()))`, or `app.reader_sees_all()`.
+  Every table below a document (`document_version`, `page`, `section`, `chunk`,
+  `chunk_enrichment`, `ocr_correction`, `ingestion_job`, `approval`) has a RESTRICTIVE
+  policy `EXISTS (parent row)`, so a hidden document hides its whole tree. The reader is:
+  the acting user (`app.user_id`; their clearance and unit path, only while `active`); or,
+  with no user, a named system job (`app.system_job`, set only by `system_session`), which
+  sees the whole tenant; otherwise public tenant-wide documents only.
 - **Tenant lookup (decision 5).** Code → tenant id only through the SECURITY DEFINER
   function `app.tenant_id_for_code(text)`; no role has BYPASSRLS.
 
@@ -446,6 +461,9 @@ so verification adds roughly one judge call to total latency, not one per senten
 Exact text: **"I can't find this in the approved documents. Here are the closest sections I found:"**
 followed by up to 3 nearest sections (title, section path, page). Used for: gate failure,
 model refuse, drop ratio exceeded, blocked input.
+Unit-only documents never leak (owner rule 10): retrieval, the gate, the nearest sections
+and any count run under the reader's RLS, so a question matching only documents the user
+cannot read gets this same refusal, with no titles, sections or counts from them.
 
 ### 7.8 Fixed footer (always shown in the PWA under every answer)
 
@@ -503,6 +521,16 @@ and the revocation set. Offline pack keys are withdrawn (§13.3).
 Weekly job compares active users with an uploaded HR list (`POST /v1/admin/hr-roster`, CSV)
 and reports mismatches to the admin. (HR alert format is not yet known; the endpoint above
 is the integration point.)
+
+### 9.2a Unit transfers (owner rule 11; M1.0g)
+
+A unit change comes from an admin with `roles.assign` (never for themselves) or the HR
+roster job; it is audited (`unit_transfer`). The read filter takes the unit from the
+database in every transaction, so access to the old unit's unit-only documents ends with
+the commit, not after any cache lifetime. The change bumps `app_user.access_epoch`; on a
+new epoch the API drops the user's cached answers (§11) and the device's offline pack is
+rebuilt without those documents on next sync (§13.3). Clearance changes follow the same
+path (`clearance_change`; admin only, never the HR job).
 
 ### 9.3 Personal-data filter (before Bedrock, caches and plain-text logs)
 
@@ -588,16 +616,20 @@ publish, Secrets Manager read for named secrets).
 | Layer | Key | Lifetime |
 | --- | --- | --- |
 | PWA app shell | build hash | until next release |
-| PWA offline pack | corpus_version | until next publish |
+| PWA offline pack | corpus_version + access_epoch | until next publish or access change |
 | PWA opened passages | chunk_id + version_id | 7 days |
 | Redis: query embedding | sha256(masked question normalised) + embedding model | 30 days |
-| Redis: retrieval result | sha256(rewritten query) + corpus_version | until next publish |
-| Redis: verified answer | sha256(normalised masked question) + corpus_version + prompt_version + model_id | until next publish |
+| Redis: retrieval result | sha256(rewritten query) + corpus_version + access scope | until next publish |
+| Redis: verified answer | sha256(normalised masked question) + corpus_version + prompt_version + model_id + access scope | until next publish |
 | Bedrock prompt caching | fixed system prompt | provider-managed (use if the chosen model supports it) |
 
 Rules: exact match only (no semantic cache); masked text only; follow-up questions in a
 conversation (turn > 1) skip the answer cache; a cache hit is still logged; normalisation =
 lowercase, collapse whitespace, strip trailing punctuation. Redis `maxmemory-policy allkeys-lru`.
+Access scope (M1.0g) = sha256(tenant, clearance, sorted unit path), so a cached answer is
+only ever served to readers with the same access. On a unit transfer or clearance change
+(`access_epoch` bump) the user's cached answers and conversations' cached results are
+dropped and the PWA clears its local answer cache.
 
 ---
 
@@ -678,7 +710,11 @@ retries with exponential backoff (max 5), unsent question kept in IndexedDB (enc
 ### 13.3 Offline pack
 
 - Contents: published chunk text, heading paths, section tree, document metadata for the
-  tenant + shared docs; MiniSearch index. No page images, no history.
+  tenant + shared docs **that the user may read** (clearance and audience, §1); MiniSearch
+  index. No page images, no history. Packs are built per access scope (§11).
+- Unit transfer (owner rule 11): the manifest carries `access_epoch`; when the server's
+  epoch differs, the next sync deletes the pack and downloads one without the old unit's
+  documents.
 - Built by `worker` on every publish → S3, compressed; target ≤ 5 MB.
 - Downloaded on first login when on Wi-Fi (or with consent on cellular); then delta by
   section when `corpus_version` changes. **On by default.**

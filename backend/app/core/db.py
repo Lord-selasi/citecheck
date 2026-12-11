@@ -81,7 +81,11 @@ def _sessionmaker() -> async_sessionmaker[AsyncSession]:
 
 
 async def _apply_context(
-    session: AsyncSession, ctx: TenantContext, *, platform_admin: bool = False
+    session: AsyncSession,
+    ctx: TenantContext,
+    *,
+    platform_admin: bool = False,
+    job: SystemJob | None = None,
 ) -> None:
     # Every setting is written explicitly, so nothing can leak in from elsewhere.
     await session.execute(
@@ -90,6 +94,7 @@ async def _apply_context(
             "set_config('app.user_id', :user_id, true), "
             "set_config('app.include_unpublished', :unpub, true), "
             "set_config('app.platform_admin', :platform, true), "
+            "set_config('app.system_job', :job, true), "
             "set_config('app.decision_id', '', true)"
         ),
         {
@@ -97,6 +102,9 @@ async def _apply_context(
             "user_id": str(ctx.user_id) if ctx.user_id else "",
             "unpub": "on" if ctx.include_unpublished else "off",
             "platform": "true" if platform_admin else "false",
+            # A named job with no user reads the whole tenant (all audiences); a user
+            # session is limited by that user's clearance and unit (owner rule 3).
+            "job": job.value if job is not None and ctx.user_id is None else "",
         },
     )
 
@@ -133,7 +141,7 @@ async def system_session(job: SystemJob) -> AsyncIterator[AsyncSession]:
             user_id=None,
             include_unpublished=job in _JOBS_SEEING_UNPUBLISHED,
         )
-        await _apply_context(session, ctx)
+        await _apply_context(session, ctx, job=job)
         yield session
 
 

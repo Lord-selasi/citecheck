@@ -131,8 +131,10 @@ async def test_partition_maintenance_job_runs() -> None:
 
 
 def test_only_db_module_sets_privileged_settings() -> None:
-    """app.platform_admin and app.decision_id are set only by app/core/db.py helpers."""
-    forbidden = re.compile(r"app\.platform_admin|app\.decision_id|app\.include_unpublished")
+    """Privileged settings are set only by app/core/db.py helpers."""
+    forbidden = re.compile(
+        r"app\.platform_admin|app\.decision_id|app\.include_unpublished|app\.system_job"
+    )
     offenders = [
         str(path.relative_to(APP_DIR))
         for path in APP_DIR.rglob("*.py")

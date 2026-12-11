@@ -149,7 +149,7 @@ async def publish_version(
     return approval_id
 
 
-async def _document_tree(
+async def document_tree(
     conn: asyncpg.Connection,
     tenant_id: uuid.UUID | None,
     audit_tenant: uuid.UUID,
@@ -157,18 +157,26 @@ async def _document_tree(
     user_id: uuid.UUID,
     short_title: str,
     uploader_id: uuid.UUID,
+    *,
+    audience_unit_id: uuid.UUID | None = None,
+    classification: str = "public",
 ) -> tuple[uuid.UUID, uuid.UUID, uuid.UUID, uuid.UUID]:
     """Document, version, page, section, one published chunk and one draft chunk."""
     doc_id, version_id, page_id, section_id = (uuid7() for _ in range(4))
     chunk_id, draft_chunk_id = uuid7(), uuid7()
     await conn.execute(
         """INSERT INTO content.document (id, tenant_id, title, short_title, doc_type,
-             issuing_body, edition_label, edition_date, created_by)
-           VALUES ($1, $2, $3, $3, 'handbook', 'Test body', '1st', '2020-01-01', $4)""",
+             issuing_body, edition_label, edition_date, created_by, audience,
+             audience_unit_id, classification)
+           VALUES ($1, $2, $3, $3, 'handbook', 'Test body', '1st', '2020-01-01', $4,
+             CASE WHEN $5::uuid IS NULL THEN 'tenant' ELSE 'unit_subtree' END::content.audience,
+             $5, $6::content.classification)""",
         doc_id,
         tenant_id,
         short_title,
         user_id,
+        audience_unit_id,
+        classification,
     )
     # Children omit tenant_id: the trigger copies it from the parent (decision C).
     await conn.execute(
@@ -294,7 +302,7 @@ async def build_world(owner: asyncpg.Connection, tenant_id: uuid.UUID) -> World:
             device_id,
             user_id,
         )
-        doc_id, version_id, chunk_id, draft_chunk_id = await _document_tree(
+        doc_id, version_id, chunk_id, draft_chunk_id = await document_tree(
             owner, tenant_id, tenant_id, seq, user_id, f"Handbook {tag}", admin_id
         )
         await owner.execute(
@@ -416,7 +424,7 @@ async def build_world(owner: asyncpg.Connection, tenant_id: uuid.UUID) -> World:
         # Shared national document: platform-admin context and an audit row (decision 4).
         await owner.execute("SELECT set_config('app.platform_admin', 'true', true)")
         await audit_row(owner, tenant_id, seq, "platform_admin_write")
-        shared_doc, shared_version, shared_chunk, shared_draft = await _document_tree(
+        shared_doc, shared_version, shared_chunk, shared_draft = await document_tree(
             owner, None, tenant_id, seq, user_id, f"Shared Act {tag}", admin_id
         )
     return World(

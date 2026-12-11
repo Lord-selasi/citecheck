@@ -97,3 +97,18 @@ async def new_tenant(owner: asyncpg.Connection) -> uuid.UUID:
             code,
         )
     return tenant_id
+
+
+async def active_user(owner: asyncpg.Connection, tenant_id: uuid.UUID) -> uuid.UUID:
+    """An active user with no unit and public clearance (owner rule 3: reads need one)."""
+    user_id = uuid7()
+    async with owner.transaction():
+        await set_tenant(owner, tenant_id)
+        await owner.execute(
+            """INSERT INTO identity.app_user (id, tenant_id, service_number, display_name,
+                 status) VALUES ($1, $2, $3, 'Test user', 'active')""",
+            user_id,
+            tenant_id,
+            "U" + user_id.hex[-12:],
+        )
+    return user_id

@@ -13,7 +13,7 @@ from app.core.db import (
     tenant_session,
 )
 from app.core.ids import uuid7
-from tests.conftest import new_tenant, set_tenant
+from tests.conftest import active_user, new_tenant, set_tenant
 from tests.world import AuditSeq, World, audit_row, build_world
 
 pytestmark = pytest.mark.integration
@@ -216,7 +216,9 @@ async def test_gps_curator_cannot_modify_shared_row(
     owner: asyncpg.Connection, world: World
 ) -> None:
     gps = await owner.fetchval("SELECT app.tenant_id_for_code('GPS')")
-    curator = TenantContext(tenant_id=gps, user_id=world.user_id, include_unpublished=True)
+    # Owner rule 3: only an active user of the tenant reads anything, so act as one.
+    gps_user = await active_user(owner, gps)
+    curator = TenantContext(tenant_id=gps, user_id=gps_user, include_unpublished=True)
     async with tenant_session(curator) as session:
         title = (
             await session.execute(
@@ -258,7 +260,9 @@ async def test_platform_admin_write_with_audit_succeeds(
     from app.audit.chain import AuditAction, append_audit_event
 
     # The test world wrote placeholder audit rows; act from a tenant with a clean chain.
-    ctx = TenantContext(tenant_id=await new_tenant(owner), user_id=world.user_id)
+    clean_tenant = await new_tenant(owner)
+    admin = await active_user(owner, clean_tenant)
+    ctx = TenantContext(tenant_id=clean_tenant, user_id=admin)
     async with platform_admin_session(ctx) as session:
         result = await session.execute(
             text("UPDATE content.document SET title = 'Shared Act (2nd)' WHERE id = :id"),
@@ -268,7 +272,7 @@ async def test_platform_admin_write_with_audit_succeeds(
         await append_audit_event(
             session,
             action=AuditAction.PLATFORM_ADMIN_WRITE,
-            actor_id=world.user_id,
+            actor_id=admin,
             target_type="document",
             target_id=str(world.shared_document_id),
         )
