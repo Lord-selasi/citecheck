@@ -277,7 +277,7 @@ async def build_world(owner: asyncpg.Connection, tenant_id: uuid.UUID) -> World:
                VALUES ($1, $2, 'tenant_admin', $3)""",
             admin_role_id,
             tenant_id,
-            ["roles.assign", "export.approve", "audit.queries.read_original"],
+            ["roles.assign", "units.transfer", "export.approve", "audit.queries.read_original"],
         )
         await owner.execute(
             "INSERT INTO identity.user_role (user_id, role_id, bootstrap) VALUES ($1, $2, true)",

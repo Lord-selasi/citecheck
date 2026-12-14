@@ -371,6 +371,102 @@ async def test_audience_unit_must_be_in_the_tenant(
             )
 
 
+# ---- explicitly added audience units (owner, 2026-12-13) ------------------------------
+
+
+async def set_added_units(
+    conn: asyncpg.Connection,
+    scene: Scene,
+    user: uuid.UUID,
+    units: list[uuid.UUID],
+    *,
+    doc: uuid.UUID | None = None,
+    audit: bool = True,
+) -> None:
+    target = scene.unit_doc if doc is None else doc
+    async with conn.transaction():
+        await act(conn, scene.world.tenant_id, user)
+        if audit:
+            seq = await next_seq(conn, scene.world.tenant_id)
+            await audit_row(
+                conn, scene.world.tenant_id, seq, "audience_change", "document", str(target)
+            )
+        await conn.execute(
+            "UPDATE content.document SET audience_added_unit_ids = $2 WHERE id = $1",
+            target,
+            units,
+        )
+
+
+async def test_added_hq_sees_document_but_not_hq_subtree(
+    rw: asyncpg.Connection, scene: Scene
+) -> None:
+    hq_user = scene.world.user_id
+    assert not await sees_document(rw, scene, hq_user, scene.unit_doc)
+    await set_added_units(rw, scene, scene.curator, [scene.hq_unit])
+    counts = await tree_counts(rw, scene, hq_user)
+    assert all(n > 0 for n in counts.values()), counts
+    # Region B sits under HQ: adding HQ grants HQ's own members, not everyone below it.
+    assert await tree_counts(rw, scene, scene.b_officer) == dict.fromkeys(TREE_QUERIES, 0)
+    # The owning unit's subtree keeps its access.
+    assert await sees_document(rw, scene, scene.a1_officer, scene.unit_doc)
+
+
+async def test_removing_an_added_unit_ends_access(rw: asyncpg.Connection, scene: Scene) -> None:
+    await set_added_units(rw, scene, scene.curator, [scene.hq_unit, scene.region_b])
+    assert await sees_document(rw, scene, scene.b_officer, scene.unit_doc)
+    await set_added_units(rw, scene, scene.curator, [scene.hq_unit])
+    assert not await sees_document(rw, scene, scene.b_officer, scene.unit_doc)
+
+
+async def test_adding_units_needs_documents_decide(rw: asyncpg.Connection, scene: Scene) -> None:
+    with pytest.raises(asyncpg.InsufficientPrivilegeError, match=r"documents\.decide"):
+        await set_added_units(rw, scene, scene.a1_officer, [scene.hq_unit])
+
+
+async def test_adding_units_needs_audit(rw: asyncpg.Connection, scene: Scene) -> None:
+    with pytest.raises(asyncpg.IntegrityConstraintViolationError, match="audience_change"):
+        await set_added_units(rw, scene, scene.curator, [scene.hq_unit], audit=False)
+
+
+async def test_added_units_only_on_unit_documents(rw: asyncpg.Connection, scene: Scene) -> None:
+    with pytest.raises(asyncpg.CheckViolationError, match="added_units"):
+        await set_added_units(
+            rw, scene, scene.curator, [scene.hq_unit], doc=scene.world.document_id
+        )
+
+
+async def test_added_units_must_be_in_the_tenant(
+    owner: asyncpg.Connection, rw: asyncpg.Connection, scene: Scene
+) -> None:
+    other = await build_world(owner, await new_tenant(owner))
+    async with owner.transaction():
+        await set_tenant(owner, other.tenant_id)
+        foreign_unit = await owner.fetchval(
+            "SELECT unit_id FROM identity.app_user WHERE id = $1", other.user_id
+        )
+    with pytest.raises(asyncpg.InsufficientPrivilegeError, match="not in this tenant"):
+        await set_added_units(rw, scene, scene.curator, [foreign_unit])
+
+
+async def test_added_units_follow_clearance(rw: asyncpg.Connection, scene: Scene) -> None:
+    """An added unit widens the audience; it never lowers the classification bar."""
+    await change_clearance(rw, scene, scene.world.admin_id, scene.curator)
+    async with rw.transaction():
+        await act(rw, scene.world.tenant_id, scene.curator)
+        seq = await next_seq(rw, scene.world.tenant_id)
+        await audit_row(
+            rw, scene.world.tenant_id, seq, "audience_change", "document", str(scene.unit_doc)
+        )
+        await rw.execute(
+            "UPDATE content.document SET classification = 'restricted', "
+            "audience_added_unit_ids = $2 WHERE id = $1",
+            scene.unit_doc,
+            [scene.region_b],
+        )
+    assert not await sees_document(rw, scene, scene.b_officer, scene.unit_doc)
+
+
 # ---- rule 11: unit transfers and clearance -------------------------------------------
 
 
@@ -418,9 +514,50 @@ async def test_transfer_needs_audit(rw: asyncpg.Connection, scene: Scene) -> Non
         )
 
 
-async def test_transfer_needs_roles_assign(rw: asyncpg.Connection, scene: Scene) -> None:
-    with pytest.raises(asyncpg.InsufficientPrivilegeError, match="may not change units"):
+async def holder_of(owner: asyncpg.Connection, scene: Scene, permission: str) -> uuid.UUID:
+    """An active HQ user whose only permission is `permission`."""
+    t = scene.world.tenant_id
+    async with owner.transaction():
+        await act(owner, t, None)
+        user = await add_user(owner, t, scene.hq_unit)
+        role_id = uuid7()
+        await owner.execute(
+            "INSERT INTO identity.role (id, tenant_id, name, permissions) VALUES ($1, $2, $3, $4)",
+            role_id,
+            t,
+            "supervisor",  # role names are a fixed list; unused in this scene
+            [permission],
+        )
+        await owner.execute(
+            "INSERT INTO identity.user_role (user_id, role_id) VALUES ($1, $2)", user, role_id
+        )
+        await audit_row(
+            owner, t, await next_seq(owner, t), "role_change", "user_role", f"{user}:{role_id}"
+        )
+    return user
+
+
+async def test_transfer_needs_units_transfer(rw: asyncpg.Connection, scene: Scene) -> None:
+    with pytest.raises(asyncpg.InsufficientPrivilegeError, match="may not transfer"):
         await transfer(rw, scene, scene.curator, scene.a1_officer, scene.region_b)
+
+
+async def test_roles_assign_alone_cannot_transfer(
+    owner: asyncpg.Connection, rw: asyncpg.Connection, scene: Scene
+) -> None:
+    assigner = await holder_of(owner, scene, "roles.assign")
+    with pytest.raises(asyncpg.InsufficientPrivilegeError, match="may not transfer"):
+        await transfer(rw, scene, assigner, scene.a1_officer, scene.region_b)
+
+
+async def test_units_transfer_alone_may_transfer_but_not_change_clearance(
+    owner: asyncpg.Connection, rw: asyncpg.Connection, scene: Scene
+) -> None:
+    mover = await holder_of(owner, scene, "units.transfer")
+    await transfer(rw, scene, mover, scene.a1_officer, scene.region_b)
+    assert not await sees_document(rw, scene, scene.a1_officer, scene.unit_doc)
+    with pytest.raises(asyncpg.InsufficientPrivilegeError, match="may not change clearance"):
+        await change_clearance(rw, scene, mover, scene.b_officer)
 
 
 async def test_nobody_transfers_themselves(rw: asyncpg.Connection, scene: Scene) -> None:
@@ -490,3 +627,33 @@ async def test_new_users_start_with_public_clearance(rw: asyncpg.Connection, sce
         async with rw.transaction():
             await act(rw, scene.world.tenant_id, scene.world.admin_id)
             await add_user(rw, scene.world.tenant_id, scene.hq_unit, clearance="confidential")
+
+
+async def test_seeded_tenant_admin_role_has_units_transfer(owner: asyncpg.Connection) -> None:
+    async with owner.transaction():
+        gps = await owner.fetchval("SELECT app.tenant_id_for_code('GPS')")
+        await set_tenant(owner, gps)
+        permissions = await owner.fetchval(
+            "SELECT permissions FROM identity.role WHERE tenant_id = $1 AND name = 'tenant_admin'",
+            gps,
+        )
+    assert "units.transfer" in permissions
+    assert "roles.assign" in permissions
+
+
+async def test_curator_cannot_classify_above_own_clearance(
+    rw: asyncpg.Connection, scene: Scene
+) -> None:
+    # The new row must stay visible to the person writing it (row security on UPDATE).
+    with pytest.raises(asyncpg.InsufficientPrivilegeError, match="row-level security"):
+        async with rw.transaction():
+            await act(rw, scene.world.tenant_id, scene.curator)
+            seq = await next_seq(rw, scene.world.tenant_id)
+            await audit_row(
+                rw, scene.world.tenant_id, seq, "audience_change", "document",
+                str(scene.unit_doc),
+            )  # fmt: skip
+            await rw.execute(
+                "UPDATE content.document SET classification = 'restricted' WHERE id = $1",
+                scene.unit_doc,
+            )
