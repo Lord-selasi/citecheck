@@ -54,6 +54,9 @@ services:
 
   worker:
     <<: *backend
+    build:
+      context: ../backend
+      target: worker-dev
     command: ["arq", "app.worker.WorkerSettings"]
 
   models:

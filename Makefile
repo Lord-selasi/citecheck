@@ -33,12 +33,12 @@ migrate: env
 ## Unit and integration tests. Integration tests use the citecheck_test database.
 test: env
 	$(COMPOSE) up -d --wait postgres redis
-	$(COMPOSE) run --rm --no-deps api pytest
+	$(COMPOSE) run --rm --no-deps worker pytest
 	$(COMPOSE) run --rm --no-deps models pytest
 	if [ -f pwa/package.json ]; then cd pwa && npm run test; fi
 
 lint: env
-	$(COMPOSE) run --rm --no-deps api sh -c "ruff check . && ruff format --check . && mypy"
+	$(COMPOSE) run --rm --no-deps worker sh -c "ruff check . && ruff format --check . && mypy"
 	$(COMPOSE) run --rm --no-deps models sh -c "ruff check . && ruff format --check . && mypy"
 	if [ -f pwa/package.json ]; then cd pwa && npm run lint && npx tsc --noEmit; fi
 

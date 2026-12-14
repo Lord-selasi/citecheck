@@ -22,7 +22,39 @@ FROM base AS dev
 RUN uv sync --no-install-project
 COPY . .
 
-# prod: runtime dependencies only, non-root.
+# ingest: runtime dependencies plus the ingest group (Docling, CPU PyTorch, OpenCV) and the
+# Docling model weights. Weights are fetched once, here, from Hugging Face (layout and
+# table models) and ModelScope (RapidOCR), checked against pinned SHA-256s, and only the
+# checked files are kept. At run time the worker is offline: no model hub is contacted.
+FROM base AS ingest
+RUN uv sync --no-dev --no-install-project --group ingest
+COPY docling-models.sha256 /opt/docling-models.sha256
+RUN docling-tools models download -o /tmp/models layout tableformer rapidocr \
+ && cd /tmp/models && sha256sum --strict -c /opt/docling-models.sha256 \
+ && awk '{print $2}' /opt/docling-models.sha256 | while read -r f; do \
+      mkdir -p "/opt/docling-models/$(dirname "$f")" && cp "$f" "/opt/docling-models/$f"; done \
+ && rm -rf /tmp/models /root/.cache
+ENV DOCLING_ARTIFACTS_PATH=/opt/docling-models \
+    HF_HUB_OFFLINE=1 \
+    TRANSFORMERS_OFFLINE=1
+
+# worker-dev: ingest plus test and lint tools. Tests and lint run here, since it is a
+# superset of the api's dependencies.
+FROM ingest AS worker-dev
+RUN uv sync --no-install-project --group ingest
+COPY . .
+
+# worker: non-root.
+FROM ingest AS worker
+COPY alembic.ini ./
+COPY app ./app
+COPY migrations ./migrations
+COPY scripts ./scripts
+RUN useradd --system --uid 10001 --no-create-home app
+USER 10001
+CMD ["arq", "app.worker.WorkerSettings"]
+
+# prod: the api. Runtime dependencies only (no Docling or PyTorch), non-root.
 FROM base AS prod
 RUN uv sync --no-dev --no-install-project
 COPY alembic.ini ./

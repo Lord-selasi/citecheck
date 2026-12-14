@@ -30,6 +30,16 @@ dependencies = [
 ]
 
 [dependency-groups]
+# Worker only (owner, 2026-12-13): Docling layout extraction and its built-in OCR. Pulls in
+# PyTorch (CPU build), so it stays out of the api image.
+ingest = [
+  "docling>=2.0",
+  "opencv-python-headless>=4.10",
+  # Listed so [tool.uv.sources] can send them to the CPU index (sources apply to direct
+  # dependencies only); Docling needs both.
+  "torch",
+  "torchvision",
+]
 dev = [
   "pytest>=8.3",
   "pytest-asyncio>=0.24",
@@ -43,6 +53,18 @@ dev = [
 # Supply-chain guard: never resolve a release younger than about two weeks.
 exclude-newer = "2026-11-22T00:00:00Z"
 package = false
+# Everything runs in Linux containers (local arm64, production x86_64).
+environments = ["sys_platform == 'linux'"]
+
+# CPU-only PyTorch: the PyPI x86_64 wheels bundle CUDA libraries (several GB) we never use.
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cpu" }
+torchvision = { index = "pytorch-cpu" }
 
 [tool.ruff]
 line-length = 100
