@@ -201,6 +201,7 @@ in officer screens.
 | Session locked | "Locked for your security. Use your fingerprint to continue." |
 | Generic error | "That didn't work. Check your signal and try again." |
 | Mic denied | "Microphone access is off. Allow it in your phone settings, or type your question." |
+| Source no longer readable (history) | "This source is no longer available to you." |
 | Storage cleared (iPhone) | "The offline documents were removed by your phone. Download them again on Wi-Fi." |
 | Logging notice (settings) | "Every question is stored securely for accountability. Supervisors see only totals. Individual questions are read only for a formal investigation." |
 

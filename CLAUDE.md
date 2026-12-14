@@ -1,7 +1,7 @@
 # CLAUDE.md — Police Reference Assistant (prototype)
 
 You are building a grounded, voice-capable reference assistant for officers of the
-Ghana Police Service. It answers questions **only** from six approved police documents,
+Ghana Police Service. It answers questions **only** from approved police documents,
 cites the exact clause for every sentence, and refuses when the documents do not
 support an answer. Every query is logged.
 

@@ -55,30 +55,35 @@ Acceptance
 
 ## M1 — Ingestion (weeks 1 to 3)
 
-**Goal:** all six PDFs turned into reviewed, structured, embedded chunks. This milestone
+**Goal:** the seed PDFs in `data/sources/` (no fixed document set; owner, 2026-12-13)
+turned into reviewed, structured, embedded chunks. This milestone
 decides answer quality; do not rush it.
 
 Tasks
-1. Admin upload endpoint and job creation (§6 steps 1–2), metadata validation.
+1. Admin upload endpoint and job creation (§6 steps 1–2), metadata validation; bulk
+   upload from a folder of PDFs with `metadata.csv` (checked in full before ingesting).
 2. Page split + text-layer detection + page images to storage (§6 step 3).
 3. Docling extraction for text pages (§6 step 4).
-4. OCR path for scanned pages: preprocessing, PaddleOCR/Docling OCR, confidence per page,
-   Textract fallback below `OCR_CONFIDENCE_MIN`, `needs_ocr_review` flag (§6 step 5).
+4. OCR path for scanned pages: preprocessing, Docling's built-in OCR, confidence recorded
+   per page; pages below `OCR_CONFIDENCE_MIN` flagged `needs_ocr_review` (§6 step 5).
+   Textract only when a curator re-runs a flagged page from the review screen.
 5. Targeted checks: clause numbering gaps/repeats, low-confidence numbers and time
    expressions, failed headings (§6 step 6).
 6. Minimal admin review screen in the PWA (admin route): page image beside extracted text,
-   flagged spans highlighted, edit + save as `ocr_correction`; corrections re-applied.
+   flagged spans highlighted, edit + save as `ocr_correction`; corrections re-applied;
+   re-run a flagged page with Textract; curator sign-off per flagged page (publish is
+   refused while a flagged page lacks one).
 7. Cleaning, structure tree, clause-level chunking, enrichment (§6 steps 8–11).
 8. `models` service: `/embed` (BGE-M3 dense + sparse), batch support; worker embeds chunks,
    builds `tsv` (§6 step 12).
 9. Injection scan and flags (§6 step 13).
 10. Publish/supersede/retire/withdraw decisions with four-eyes rule (owner may act as second
     person in the prototype, recorded), `corpus_version` increment, chunk status trigger.
-11. `make ingest DOC=...` CLI wrapper for the same job.
+11. `make ingest DOC=...` CLI wrapper for the same job (`SOURCES=<folder>` for bulk).
 12. Record each document's edition label and date (watch-out W7).
 
 Acceptance
-- [ ] All six documents ingested and published; every scanned page either ≥ 0.90 confidence
+- [ ] All seed documents in `data/sources/` ingested and published; every scanned page either ≥ 0.90 confidence
       or human-reviewed.
 - [ ] Spot check: 20 random chunks per document match the original page word for word
       (script picks them; owner confirms in the review screen).

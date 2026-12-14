@@ -8,7 +8,7 @@ Version 1.1, 2026-12-07. Source of truth for the build. Derived from the owner's
 ## 1. Purpose and scope
 
 An officer asks a question by text or voice. The system finds the relevant clauses in
-six approved police documents, writes a short answer in which **every sentence cites a
+the approved police documents, writes a short answer in which **every sentence cites a
 clause and quotes it**, verifies each sentence, and returns it with tappable citations.
 If the documents do not support an answer, it refuses with the exact refusal text (§7.7).
 
@@ -17,14 +17,20 @@ code `GPS`). The data model is multi-tenant from day one; only one tenant is cre
 
 **Language:** English only, tuned for Ghanaian accents and phrasing.
 
-**Corpus:** six PDFs, about 300+ pages each (about 1,800 pages). Some are scanned. The
-police have confirmed they are public documents. Sensitive operational documents are
-excluded by the owner before ingestion.
+**Corpus (owner, 2026-12-13):** open-ended; there is no fixed document set and no
+document list in code. Curators upload documents one at a time or in bulk (a folder of
+PDFs with a `metadata.csv`), entering each document's metadata (§6 step 1). Documents run
+to hundreds of pages; some are scanned. Seed and test data: a few PDFs (clean text and
+scanned) with a `metadata.csv` in `/data/sources/`, treated as seed data, not a fixed
+corpus.
 
 **Access rule (owner rules 3, 10, 11; 2026-12-11):** an `active` user reads a published
 document of their tenant (or a shared national document) when its classification is at or
 below the user's clearance **and** its audience is the whole tenant, or the user's unit is
-inside the subtree of the document's audience unit. GPS documents default to audience =
+inside the subtree of the document's owning (audience) unit, or the user's unit is one the
+curator added to the document's audience explicitly (that unit's own members, not its
+subtree). There is no automatic upward inheritance: HQ sees a unit-only document only when
+added (owner, 2026-12-13). GPS documents default to audience =
 tenant (all police) and classification `public`; curators may make a document unit-only.
 Unit-only documents never leak (§7.7). A unit transfer ends access at once (§9.2a).
 
@@ -45,8 +51,9 @@ Officer phone (PWA) ──TLS──► Caddy (TLS, headers, rate limit) ──�
        ▲                          ▲                   Presidio, Piper (CPU)
        │                          │
   "worker" (Arq): ingestion, OCR, embedding           External (via AWS only):
-                                                      Bedrock (LLM), Textract (weak OCR
-  S3: originals, page images, offline packs,          pages), Transcribe (optional STT)
+                                                      Bedrock (LLM), Textract (curator
+  S3: originals, page images, offline packs,          re-runs of flagged OCR pages),
+      backups, audit checkpoints                      Transcribe (optional STT)
       backups, audit checkpoints
 ```
 
@@ -100,7 +107,7 @@ python-jose or authlib (JWT validation), litellm (LLM gateway to Bedrock), boto3
 structlog, tenacity, orjson, cryptography (PyCA; AES-GCM field encryption and Ed25519
 audit checkpoint signing; approved 2026-12-06).
 
-**Ingestion:** docling, pypdfium2, paddleocr (or docling's OCR engine), opencv-python-headless,
+**Ingestion:** docling, pypdfium2, docling's built-in OCR engine (owner, 2026-12-13; not paddleocr), opencv-python-headless,
 Pillow, rapidfuzz.
 
 **Models service:** FlagEmbedding or sentence-transformers (BGE-M3 dense + sparse),
@@ -124,7 +131,7 @@ self-hosted SVG). See `docs/UX.md`.
 Docker). All Python tooling runs inside Docker; no host Python is required.
 
 **AWS (region `eu-west-2` by default, configurable):** EC2, RDS PostgreSQL, S3,
-Secrets Manager, Bedrock, Textract (weak OCR pages only), Transcribe (optional STT),
+Secrets Manager, Bedrock, Textract (curator re-runs of flagged OCR pages only), Transcribe (optional STT),
 CloudWatch, AWS Budgets, SNS (SMS invitations).
 
 Nothing else without approval (CLAUDE.md rule 2).
@@ -159,8 +166,8 @@ Nothing else without approval (CLAUDE.md rule 2).
 CLAUDE.md, Makefile, .env.example, .gitignore
 ```
 
-The six source PDFs are never committed to Git. Keep them in `/data/sources/` (ignored)
-locally and in S3 `originals/` in production.
+Source PDFs are never committed to Git. Keep them in `/data/sources/` (ignored) locally,
+with the seed `metadata.csv`, and in S3 `originals/` in production.
 
 ---
 
@@ -196,7 +203,7 @@ IDs: UUID v7 generated in the app. Times: `timestamptz` UTC. Enums as PostgreSQL
 | Table | Columns (key ones) | Notes |
 | --- | --- | --- |
 | `tenant` | id, code (unique), name, status, settings jsonb, created_at | Seed one: GPS |
-| `document` | id, tenant_id (null = shared national doc), title, short_title, doc_type, issuing_body, classification, audience (default tenant), audience_unit_id, status, edition_label, edition_date, created_by, approved_by, created_at | `(tenant_id, short_title)` unique. audience_unit_id set iff audience = unit_subtree, same tenant; shared docs are always audience = tenant. Changing audience or classification needs `documents.decide` and an `audience_change` audit_event (M1.0g). `status` is derived from its versions (maintained by trigger; rules confirmed in M1) |
+| `document` | id, tenant_id (null = shared national doc), title, short_title, doc_type, issuing_body, classification, audience (default tenant), audience_unit_id (the owning unit), audience_added_unit_ids uuid[], status, edition_label, edition_date, created_by, approved_by, created_at | `(tenant_id, short_title)` unique. audience_unit_id set iff audience = unit_subtree, same tenant; audience_added_unit_ids (same tenant, ≤ 64) only on unit_subtree documents, each granting that unit's own members (M1.0h); shared docs are always audience = tenant. Changing audience, units or classification needs `documents.decide` and an `audience_change` audit_event (M1.0g). `status` is derived from its versions (maintained by trigger; rules confirmed in M1) |
 | `document_version` | id, document_id, tenant_id, status (doc_status), version_label, effective_from, effective_to, source_s3_key, sha256, page_count, ocr_used, ocr_mean_confidence, published_at, superseded_by, uploaded_by (M1.0e: acting user; cannot publish own tenant version) | sha256 unique per document. **Status lives here** (owner decision J); publishing a new version sets the previous published version to `superseded` |
 | `page` | id, version_id, tenant_id, page_no, image_s3_key, has_text_layer, ocr_engine, ocr_confidence, reviewed_by, reviewed_at | One row per page |
 | `section` | id, version_id, tenant_id, parent_id, path, number, heading, ordinal, page_start, page_end | `(version_id, path)` unique |
@@ -218,7 +225,7 @@ through RLS (M1.0g), so an audience change applies to every chunk at once and ca
 
 | Table | Columns | Notes |
 | --- | --- | --- |
-| `app_user` | id, tenant_id, idp_subject (Keycloak sub, unique), service_number, display_name, rank, unit_id, clearance (classification, default public), access_epoch int, status, phone_hmac, created_at, activated_at, deactivated_at, deactivated_reason | `(tenant_id, service_number)` unique. New users start `public`. unit_id/clearance change: by a user with `roles.assign` (never themselves) or, for unit only, the HR roster job; audited (`unit_transfer` / `clearance_change`); bumps `access_epoch` (set only by the database) |
+| `app_user` | id, tenant_id, idp_subject (Keycloak sub, unique), service_number, display_name, rank, unit_id, clearance (classification, default public), access_epoch int, status, phone_hmac, created_at, activated_at, deactivated_at, deactivated_reason | `(tenant_id, service_number)` unique. New users start `public`. unit_id change: by a user with `units.transfer` or the HR roster job; clearance change: by a user with `roles.assign`; never for themselves (M1.0h); audited (`unit_transfer` / `clearance_change`); bumps `access_epoch` (set only by the database) |
 | `unit` | id, tenant_id, parent_id, name, level, region | |
 | `role` / `user_role` | role: id, tenant_id, name, permissions text[]; user_role: user_id, role_id, tenant_id, scope_unit_id, granted_by, granted_at, expires_at, confirmed_by, confirmed_at, bootstrap | Roles: officer, supervisor, curator, auditor, tenant_admin. M1.0a: no self-grant; auditor/tenant_admin grants inactive until a second tenant_admin confirms; bootstrap grants only by owner-run migration/CLI; every grant, confirmation and revocation audited (`role_change`). platform_admin is a separate, tenant-less role (built in M1) |
 | `invitation` | id, tenant_id, service_number, phone_hmac, token_hash, otp_hash, expires_at, used_at, attempts, issued_by, created_at | Single use, 48 h, max 5 attempts |
@@ -306,7 +313,9 @@ CREATE POLICY chunk_read ON content.chunk AS RESTRICTIVE FOR SELECT USING (
   chunk status. Approvals are immutable.
 - **Audience and clearance (owner rules 3, 10; M1.0g).** RESTRICTIVE `document_access`
   policy on `document`: `classification <= app.reader_clearance() AND (audience_unit_id IS
-  NULL OR audience_unit_id = ANY(app.reader_unit_path()))`, or `app.reader_sees_all()`.
+  NULL OR audience_unit_id = ANY(app.reader_unit_path()) OR app.reader_unit() =
+  ANY(audience_added_unit_ids))`, or `app.reader_sees_all()`. The new row of an UPDATE must
+  stay readable by the writer, so a curator cannot classify above their own clearance.
   Every table below a document (`document_version`, `page`, `section`, `chunk`,
   `chunk_enrichment`, `ocr_correction`, `ingestion_job`, `approval`) has a RESTRICTIVE
   policy `EXISTS (parent row)`, so a hidden document hides its whole tree. The reader is:
@@ -326,8 +335,11 @@ included (owner decision B; test this).
 Runs in `worker`. Triggered by `POST /v1/admin/documents`. Each step writes to
 `ingestion_job.step_log`.
 
-1. **Register**: metadata required: title, short_title, doc_type, issuing_body,
-   edition_label, edition_date, classification. Compute SHA-256. Store original in S3
+1. **Register**: metadata, entered by the uploader for each document (upload form, or a
+   `metadata.csv` row in a bulk upload): title, short_title, doc_type, issuing_body,
+   edition_label, edition_date, classification, audience (owning unit and any added
+   units). A bulk manifest is checked in full before any file is ingested; units are
+   named exactly or by id, never guessed. Compute SHA-256. Store original in S3
    `originals/{tenant}/{document}/{version}.pdf`.
 2. **Scan**: file type by magic bytes (`%PDF`), ≤ 200 MB, reject encrypted PDFs, strip
    JavaScript/embedded files/annotations by re-rendering pages to images + text layer
@@ -336,9 +348,12 @@ Runs in `worker`. Triggered by `POST /v1/admin/documents`. Each step writes to
    layer per page (`has_text_layer` if ≥ 50 extractable chars and not garbage by
    dictionary-word ratio ≥ 0.6).
 4. **Text pages**: Docling layout-aware extraction (headings, numbered clauses, tables).
-5. **Scanned pages**: preprocess (deskew, denoise, contrast) → PaddleOCR / Docling OCR
-   with per-word confidence. Pages with mean confidence < `OCR_CONFIDENCE_MIN` (0.90)
-   → Textract `AnalyzeDocument` (layout). Still < 0.90 → `needs_ocr_review`.
+5. **Scanned pages** (owner, 2026-12-13): preprocess (deskew, denoise, contrast) →
+   Docling's built-in OCR with per-word confidence; each page's confidence is recorded.
+   Quality gate: a page with mean confidence < `OCR_CONFIDENCE_MIN` (0.90) is flagged
+   (`needs_ocr_review`) and shown in the curator review screen, where the curator may
+   re-run it with Textract `AnalyzeDocument` (layout). Textract is never called without
+   that request. No flagged page is published without curator sign-off.
 6. **Targeted checks** (flag the page, do not auto-fix): clause numbers that skip or
    repeat; numbers and time expressions (`\d+\s*(hours?|days?|months?|years?)`) with
    any low-confidence character; headings that fail to parse.
@@ -359,6 +374,7 @@ Runs in `worker`. Triggered by `POST /v1/admin/documents`. Each step writes to
     ("ignore (all|previous) instructions", "you are now", "system prompt", etc.).
 14. **Ready for review** → second person (or owner, for the prototype) runs the
     per-document test questions and publishes. Publish increments `corpus_version`.
+    Publishing is refused while any flagged page of the version lacks a curator sign-off.
 
 Supersede, never delete. A withdraw sets status `retired` immediately and increments
 `corpus_version`.
@@ -522,15 +538,16 @@ Weekly job compares active users with an uploaded HR list (`POST /v1/admin/hr-ro
 and reports mismatches to the admin. (HR alert format is not yet known; the endpoint above
 is the integration point.)
 
-### 9.2a Unit transfers (owner rule 11; M1.0g)
+### 9.2a Unit transfers (owner rule 11; M1.0g, M1.0h)
 
-A unit change comes from an admin with `roles.assign` (never for themselves) or the HR
+A unit change comes from an admin with `units.transfer` (never for themselves) or the HR
 roster job; it is audited (`unit_transfer`). The read filter takes the unit from the
 database in every transaction, so access to the old unit's unit-only documents ends with
 the commit, not after any cache lifetime. The change bumps `app_user.access_epoch`; on a
 new epoch the API drops the user's cached answers (§11) and the device's offline pack is
 rebuilt without those documents on next sync (§13.3). Clearance changes follow the same
-path (`clearance_change`; admin only, never the HR job).
+path (`clearance_change`; an admin with `roles.assign` only, never the HR job). Query
+history hides sources the officer can no longer read (§10).
 
 ### 9.3 Personal-data filter (before Bedrock, caches and plain-text logs)
 
@@ -605,7 +622,11 @@ publish, Secrets Manager read for named secrets).
   text). Every published count below 5 is suppressed, with secondary suppression so a
   hidden count cannot be recovered from a total; rates are shown only when both parts are
   ≥ 5 (M1.0d, `app/stats/suppression.py`).
-- Officers see their own history for 30 days.
+- Officers see their own history for 30 days. History is filtered by the same read rule
+  as answers (§1): after a transfer or a change of audience or clearance, quotes and
+  citations from documents the officer can no longer read are hidden and replaced with
+  "This source is no longer available to you." (UX.md §6.2). The audit log and query_log
+  keep the full record (owner, 2026-12-13).
 - Nightly `audit_checkpoint` job; weekly chain verification job; any break → alert.
 - Retention placeholder: 7 years for query_log and audit (config), 12 months for app logs.
 
@@ -680,7 +701,9 @@ Opus audio per sentence after its `sentence` message; then `done`.
 
 POST /v1/admin/invitations · POST /v1/admin/users/{id}/deactivate · POST /v1/admin/hr-roster ·
 GET/POST /v1/admin/users, /roles, /devices · POST /v1/admin/documents (multipart) ·
+POST /v1/admin/documents/bulk (multipart: PDFs + metadata.csv) ·
 GET /v1/admin/jobs/{id} · GET /v1/admin/versions/{id}/review · POST /v1/admin/pages/{id}/correction ·
+POST /v1/admin/pages/{id}/textract (curator re-run of a flagged page) · POST /v1/admin/pages/{id}/signoff ·
 POST /v1/admin/versions/{id}/decision `{approve|reject|publish|retire|withdraw, note}` ·
 GET /v1/admin/feedback · GET /v1/admin/stats · GET /v1/admin/eval/runs ·
 POST /v1/audit/queries/search · GET /v1/audit/queries/{id}/original · GET /v1/audit/events
