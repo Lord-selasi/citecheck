@@ -16,6 +16,7 @@ FAKE_HASH = "0" * 64
 # Every table in SPEC §5 (as amended 2026-12-06).
 ALL_TABLES = (
     "content.tenant",
+    "content.collection",
     "content.document",
     "content.document_version",
     "content.page",
@@ -57,6 +58,7 @@ FAKE_CIPHERTEXT = b"\x01\x04key1" + b"\x00" * 12 + b"ciphertext"
 
 # Tables whose rows can be shared (tenant_id NULL) under a shared national document.
 SHARED_CAPABLE = (
+    "content.collection",
     "content.document",
     "content.document_version",
     "content.page",
@@ -161,22 +163,30 @@ async def document_tree(
     audience_unit_id: uuid.UUID | None = None,
     classification: str = "public",
 ) -> tuple[uuid.UUID, uuid.UUID, uuid.UUID, uuid.UUID]:
-    """Document, version, page, section, one published chunk and one draft chunk."""
+    """Collection, document, version, page, section, one published and one draft chunk."""
     doc_id, version_id, page_id, section_id = (uuid7() for _ in range(4))
-    chunk_id, draft_chunk_id = uuid7(), uuid7()
+    chunk_id, draft_chunk_id, collection_id = uuid7(), uuid7(), uuid7()
+    await conn.execute(
+        "INSERT INTO content.collection (id, tenant_id, name) VALUES ($1, $2, $3)",
+        collection_id,
+        tenant_id,
+        f"Collection {short_title}",
+    )
+    await audit_row(conn, audit_tenant, seq, "collection_change", "collection", str(collection_id))
     await conn.execute(
         """INSERT INTO content.document (id, tenant_id, title, short_title, doc_type,
              issuing_body, edition_label, edition_date, created_by, audience,
-             audience_unit_id, classification)
+             audience_unit_id, classification, collection_id)
            VALUES ($1, $2, $3, $3, 'handbook', 'Test body', '1st', '2020-01-01', $4,
              CASE WHEN $5::uuid IS NULL THEN 'tenant' ELSE 'unit_subtree' END::content.audience,
-             $5, $6::content.classification)""",
+             $5, $6::content.classification, $7)""",
         doc_id,
         tenant_id,
         short_title,
         user_id,
         audience_unit_id,
         classification,
+        collection_id,
     )
     # Children omit tenant_id: the trigger copies it from the parent (decision C).
     await conn.execute(
@@ -443,3 +453,46 @@ async def build_world(owner: asyncpg.Connection, tenant_id: uuid.UUID) -> World:
         query_created_at=query_created_at,
         feedback_id=feedback_id,
     )
+
+
+async def make_collection(
+    owner: asyncpg.Connection,
+    tenant_id: uuid.UUID,
+    name: str,
+    parent_id: uuid.UUID | None = None,
+) -> uuid.UUID:
+    """A tenant collection created by the owner connection, audited like a curator's."""
+    collection_id = uuid7()
+    async with owner.transaction():
+        await set_tenant(owner, tenant_id)
+        seq = AuditSeq()
+        seq.value = await owner.fetchval(
+            "SELECT coalesce(max(seq), 0) FROM audit.audit_event WHERE tenant_id = $1", tenant_id
+        )
+        await owner.execute(
+            "INSERT INTO content.collection (id, tenant_id, parent_id, name) "
+            "VALUES ($1, $2, $3, $4)",
+            collection_id,
+            tenant_id,
+            parent_id,
+            name,
+        )
+        await audit_row(
+            owner, tenant_id, seq, "collection_change", "collection", str(collection_id)
+        )
+    return collection_id
+
+
+async def ensure_collection(owner: asyncpg.Connection, tenant_id: uuid.UUID, name: str) -> str:
+    """A root collection called `name` in the tenant, created once (for the shared GPS tenant)."""
+    async with owner.transaction():
+        await set_tenant(owner, tenant_id)
+        exists = await owner.fetchval(
+            "SELECT count(*) FROM content.collection "
+            "WHERE tenant_id = $1 AND parent_id IS NULL AND name = $2",
+            tenant_id,
+            name,
+        )
+    if not exists:
+        await make_collection(owner, tenant_id, name)
+    return name

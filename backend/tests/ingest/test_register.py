@@ -9,9 +9,12 @@ import pytest
 from pydantic import ValidationError
 
 from app.core.db import TenantContext, tenant_session
+from app.ingest.collections import CollectionError
 from app.ingest.register import (
     DocumentMetadata,
+    MetadataConflictError,
     Registration,
+    ShortTitleTakenError,
     UploadNotAllowedError,
     original_key,
     register_upload,
@@ -20,7 +23,7 @@ from app.ingest.scan import PdfRejectedError
 from app.storage.local import LocalStorage
 from tests.conftest import active_user, new_tenant, set_tenant
 from tests.ingest.pdfs import text_pdf
-from tests.world import AuditSeq, audit_row
+from tests.world import AuditSeq, audit_row, make_collection
 
 pytestmark = pytest.mark.integration
 
@@ -39,6 +42,7 @@ def metadata(**overrides: object) -> DocumentMetadata:
         "issuing_body": "Ghana Police Service",
         "edition_label": "2nd edition",
         "edition_date": date(2019, 6, 1),
+        "collection": "Manuals",
         **overrides,
     }
     return DocumentMetadata.model_validate(fields)
@@ -75,7 +79,9 @@ async def grant(
 
 @pytest.fixture
 async def tenant(owner: asyncpg.Connection) -> uuid.UUID:
-    return await new_tenant(owner)
+    tenant_id = await new_tenant(owner)
+    await make_collection(owner, tenant_id, "Manuals")
+    return tenant_id
 
 
 @pytest.fixture
@@ -297,3 +303,58 @@ async def test_unit_document_with_added_units_is_recorded_and_audited(
 def test_bad_metadata_is_rejected(overrides: dict[str, object]) -> None:
     with pytest.raises(ValidationError):
         metadata(**overrides)
+
+
+async def test_new_version_cannot_change_audience_or_collection(
+    owner: asyncpg.Connection, tenant: uuid.UUID, curator: uuid.UUID, storage: LocalStorage
+) -> None:
+    await make_collection(owner, tenant, "Other shelf")
+    await register(tenant, curator, storage, text_pdf([PAGE]))
+    with pytest.raises(MetadataConflictError):
+        await register(tenant, curator, storage, text_pdf([PAGE, PAGE]), collection="Other shelf")
+    with pytest.raises(MetadataConflictError):
+        await register(
+            tenant, curator, storage, text_pdf([PAGE, PAGE]), classification="restricted"
+        )
+
+
+async def test_unknown_collection_is_rejected(
+    tenant: uuid.UUID, curator: uuid.UUID, storage: LocalStorage
+) -> None:
+    with pytest.raises(CollectionError, match="no collection has this path"):
+        await register(tenant, curator, storage, text_pdf([PAGE]), collection="Law > Acts")
+
+
+async def test_short_title_of_a_hidden_document_gets_a_fixed_message(
+    owner: asyncpg.Connection, tenant: uuid.UUID, curator: uuid.UUID, storage: LocalStorage
+) -> None:
+    async with owner.transaction():
+        await set_tenant(owner, tenant)
+        region = uuid.uuid4()
+        await owner.execute(
+            "INSERT INTO identity.unit (id, tenant_id, name) VALUES ($1, $2, 'Region A')",
+            region,
+            tenant,
+        )
+        unit_uploader = uuid.uuid4()
+        await owner.execute(
+            "INSERT INTO identity.app_user (id, tenant_id, service_number, display_name, "
+            "unit_id, status) VALUES ($1, $2, $3, 'Curator A', $4, 'active')",
+            unit_uploader,
+            tenant,
+            "C" + unit_uploader.hex[-12:],
+            region,
+        )
+    await grant(owner, tenant, unit_uploader, ["documents.upload"])
+    await register(
+        tenant,
+        unit_uploader,
+        storage,
+        text_pdf([PAGE]),
+        audience="unit_subtree",
+        audience_unit_id=region,
+    )
+    # `curator` has no unit, so cannot see that document; the clash must not say more.
+    with pytest.raises(ShortTitleTakenError) as caught:
+        await register(tenant, curator, storage, text_pdf([PAGE, PAGE]))
+    assert str(caught.value) == "This short title is already in use. Choose another."

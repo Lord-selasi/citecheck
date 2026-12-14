@@ -12,6 +12,9 @@ from scripts import ingest
 from tests.conftest import active_user
 from tests.ingest.pdfs import text_pdf
 from tests.ingest.test_register import grant
+from tests.world import ensure_collection
+
+CLI_COLLECTION = "CLI tests"
 
 pytestmark = pytest.mark.integration
 
@@ -23,6 +26,7 @@ async def service_number(owner: asyncpg.Connection) -> str:
     gps: uuid.UUID = await owner.fetchval("SELECT app.tenant_id_for_code('GPS')")
     user = await active_user(owner, gps)
     await grant(owner, gps, user, ["documents.upload"])
+    await ensure_collection(owner, gps, CLI_COLLECTION)
     return "U" + user.hex[-12:]  # active_user's service number
 
 
@@ -42,6 +46,7 @@ def files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
                 "issuing_body": "Ghana Police Service",
                 "edition_label": "2021",
                 "edition_date": "2021-03-01",
+                "collection": CLI_COLLECTION,
             }
         )
     )
@@ -94,11 +99,14 @@ async def test_ingest_unknown_uploader(
 
 # ---- bulk: a folder of PDFs with metadata.csv (owner, 2026-12-13) ---------------------
 
-CSV_HEADER = "file,title,short_title,doc_type,issuing_body,edition_label,edition_date\n"
+CSV_HEADER = "file,title,short_title,doc_type,issuing_body,edition_label,edition_date,collection\n"
 
 
 def csv_row(file: str, short_title: str) -> str:
-    return f"{file},Station Procedures,{short_title},sop,Ghana Police Service,2021,2021-03-01\n"
+    return (
+        f"{file},Station Procedures,{short_title},sop,Ghana Police Service,2021,2021-03-01,"
+        f"{CLI_COLLECTION}\n"
+    )
 
 
 @pytest.fixture
@@ -140,7 +148,7 @@ async def test_bulk_with_a_bad_row_ingests_nothing(
     assert await ingest.run_bulk(sources, service_number) == ingest.EXIT_REJECTED
     err = capsys.readouterr().err
     assert "metadata.csv line 3: file: no such file" in err
-    assert "nothing was ingested" in err
+    assert "nothing was ingested; fix the errors above and run again." in err
     gps = await owner.fetchval("SELECT app.tenant_id_for_code('GPS')")
     async with owner.transaction():
         await owner.execute("SELECT set_config('app.tenant_id', $1, true)", str(gps))

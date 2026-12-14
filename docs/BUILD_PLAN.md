@@ -81,6 +81,9 @@ Tasks
     person in the prototype, recorded), `corpus_version` increment, chunk status trigger.
 11. `make ingest DOC=...` CLI wrapper for the same job (`SOURCES=<folder>` for bulk).
 12. Record each document's edition label and date (watch-out W7).
+13. Collection tree (owner, 2026-12-13): `collection` table, one collection per document,
+    managed by curators with `documents.decide`, audited; `make collection`. Browsing,
+    search scope, per-collection packs and eval use it in M2–M4.
 
 Acceptance
 - [ ] All seed documents in `data/sources/` ingested and published; every scanned page either ≥ 0.90 confidence

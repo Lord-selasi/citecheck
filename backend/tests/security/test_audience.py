@@ -657,3 +657,71 @@ async def test_curator_cannot_classify_above_own_clearance(
                 "UPDATE content.document SET classification = 'restricted' WHERE id = $1",
                 scene.unit_doc,
             )
+
+
+# ---- subtree grants (owner, 2026-12-13) ---------------------------------------------
+
+
+async def set_subtree_units(
+    conn: asyncpg.Connection, scene: Scene, user: uuid.UUID, units: list[uuid.UUID], *, audit: bool
+) -> None:
+    async with conn.transaction():
+        await act(conn, scene.world.tenant_id, user)
+        if audit:
+            seq = await next_seq(conn, scene.world.tenant_id)
+            await audit_row(
+                conn, scene.world.tenant_id, seq, "audience_change", "document",
+                str(scene.unit_doc),
+            )  # fmt: skip
+        await conn.execute(
+            "UPDATE content.document SET audience_added_subtree_unit_ids = $2 WHERE id = $1",
+            scene.unit_doc,
+            units,
+        )
+
+
+async def test_subtree_grant_covers_units_below(
+    owner: asyncpg.Connection, rw: asyncpg.Connection, scene: Scene
+) -> None:
+    async with owner.transaction():
+        await act(owner, scene.world.tenant_id, None)
+        district_b1 = await add_unit(owner, scene.world.tenant_id, scene.region_b, "District B1")
+        b1_officer = await add_user(owner, scene.world.tenant_id, district_b1)
+    await set_added_units(rw, scene, scene.curator, [scene.region_b])
+    assert await sees_document(rw, scene, scene.b_officer, scene.unit_doc)
+    assert not await sees_document(rw, scene, b1_officer, scene.unit_doc)
+    # Same unit as a subtree grant instead: District B1 now sees it too.
+    async with rw.transaction():
+        await act(rw, scene.world.tenant_id, scene.curator)
+        seq = await next_seq(rw, scene.world.tenant_id)
+        await audit_row(
+            rw, scene.world.tenant_id, seq, "audience_change", "document", str(scene.unit_doc)
+        )
+        await rw.execute(
+            "UPDATE content.document SET audience_added_unit_ids = '{}', "
+            "audience_added_subtree_unit_ids = $2 WHERE id = $1",
+            scene.unit_doc,
+            [scene.region_b],
+        )
+    assert await sees_document(rw, scene, b1_officer, scene.unit_doc)
+    assert not await sees_document(rw, scene, scene.world.user_id, scene.unit_doc)  # HQ
+
+
+async def test_hq_subtree_grant_is_whole_tenant_and_needs_decide_and_audit(
+    rw: asyncpg.Connection, scene: Scene
+) -> None:
+    with pytest.raises(asyncpg.InsufficientPrivilegeError, match=r"documents\.decide"):
+        await set_subtree_units(rw, scene, scene.a1_officer, [scene.hq_unit], audit=True)
+    with pytest.raises(asyncpg.IntegrityConstraintViolationError, match="audience_change"):
+        await set_subtree_units(rw, scene, scene.curator, [scene.hq_unit], audit=False)
+    await set_subtree_units(rw, scene, scene.curator, [scene.hq_unit], audit=True)
+    for user in (scene.world.user_id, scene.b_officer, scene.a1_officer):
+        assert await sees_document(rw, scene, user, scene.unit_doc)
+    # Classification still applies.
+    assert not await sees_document(rw, scene, scene.invited_a1, scene.unit_doc)
+
+
+async def test_unit_cannot_be_in_both_added_lists(rw: asyncpg.Connection, scene: Scene) -> None:
+    await set_added_units(rw, scene, scene.curator, [scene.region_b])
+    with pytest.raises(asyncpg.CheckViolationError, match="added_units"):
+        await set_subtree_units(rw, scene, scene.curator, [scene.region_b], audit=True)

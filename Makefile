@@ -5,10 +5,10 @@ SHELL := /bin/sh
 COMPOSE := docker compose --env-file .env -f infra/docker-compose.yml -p citecheck
 GITLEAKS_IMAGE := zricethezav/gitleaks:v8.30.1
 
-.PHONY: help env dev down logs migrate test lint ci secrets ingest eval e2e deploy
+.PHONY: help env dev down logs migrate test lint ci secrets ingest collection eval e2e deploy
 
 help:
-	@echo "make dev | down | logs | migrate | test | lint | ci | secrets | ingest DOC=<pdf> META=<json> | SOURCES=<dir> UPLOADER=<service no> | eval | e2e"
+	@echo "make dev | down | logs | migrate | test | lint | ci | secrets | ingest DOC=<pdf> META=<json> | SOURCES=<dir> UPLOADER=<service no> | collection COLLECTION=<path>|LIST=1 CURATOR=<service no> | eval | e2e"
 
 env:
 	@sh infra/local/init-env.sh
@@ -66,6 +66,14 @@ else
 	  worker python -m scripts.ingest --doc /ingest/document.pdf \
 	  --meta /ingest/metadata.json --uploader "$(UPLOADER)"
 endif
+
+# Needs the stack running. Creates the missing levels of a collection path, or lists them.
+collection:
+	@test -n "$(CURATOR)" && test -n "$(COLLECTION)$(LIST)" || \
+	  { echo 'usage: make collection COLLECTION="Law > Constitution" CURATOR=<service number>'; \
+	    echo '       make collection LIST=1 CURATOR=<service number>'; exit 1; }
+	$(COMPOSE) run --rm --no-deps worker python -m scripts.collection --curator "$(CURATOR)" \
+	  $(if $(COLLECTION),--path "$(COLLECTION)") $(if $(LIST),--list)
 
 eval:
 	@echo "make eval arrives in M2 (BUILD_PLAN M2 task 9)." && exit 1

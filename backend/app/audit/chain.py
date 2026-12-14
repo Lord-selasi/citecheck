@@ -59,6 +59,7 @@ class AuditAction(enum.StrEnum):
     AUDIENCE_CHANGE = "audience_change"
     UNIT_TRANSFER = "unit_transfer"
     CLEARANCE_CHANGE = "clearance_change"
+    COLLECTION_CHANGE = "collection_change"
 
 
 class AuditDetailError(ValueError):

@@ -21,8 +21,15 @@ from sqlalchemy import text
 from app.core.config import get_settings
 from app.core.db import SystemJob, TenantContext, dispose_engine, system_session, tenant_session
 from app.ingest.bulk import MANIFEST_NAME, read_manifest, unit_index
+from app.ingest.collections import CollectionError, collection_index
 from app.ingest.job import JobStateError, run_page_split
-from app.ingest.register import DocumentMetadata, UploadNotAllowedError, register_upload
+from app.ingest.register import (
+    DocumentMetadata,
+    MetadataConflictError,
+    ShortTitleTakenError,
+    UploadNotAllowedError,
+    register_upload,
+)
 from app.ingest.scan import PdfRejectedError
 from app.storage import build_storage
 from app.storage.base import ObjectStorage
@@ -80,6 +87,10 @@ async def _ingest_one(
     except UploadNotAllowedError:
         print(f"{prefix}uploader: not allowed to upload documents", file=sys.stderr)
         return EXIT_NOT_ALLOWED
+    except (CollectionError, MetadataConflictError, ShortTitleTakenError) as exc:
+        # Both carry fixed wording only.
+        print(f"{prefix}metadata: {exc}", file=sys.stderr)
+        return EXIT_REJECTED
     except JobStateError as exc:
         # JobStateError text is our own fixed wording (status or failure code).
         print(f"{prefix}job: {exc}", file=sys.stderr)
@@ -131,11 +142,16 @@ async def run_bulk(sources: Path, service_number: str) -> int:
                     for r in await session.execute(text("SELECT id, name FROM identity.unit"))
                 ]
             )
-        rows, errors = await asyncio.to_thread(read_manifest, sources, raw, units)
+            collections = await collection_index(session)
+        rows, errors = await asyncio.to_thread(read_manifest, sources, raw, units, collections)
         for error in errors:
             print(str(error), file=sys.stderr)
         if errors:
-            print(f"bulk: {len(errors)} problem(s); nothing was ingested", file=sys.stderr)
+            print(
+                f"bulk: {len(errors)} problem(s); "
+                "nothing was ingested; fix the errors above and run again.",
+                file=sys.stderr,
+            )
             return EXIT_REJECTED
         storage = build_storage(get_settings())
         failed = 0

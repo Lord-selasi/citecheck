@@ -14,10 +14,12 @@ from typing import Annotated, Self
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.audit.chain import AuditAction, append_audit_event
 from app.core.ids import uuid7
+from app.ingest.collections import collection_index, resolve
 from app.ingest.scan import ScannedPdf, scan_pdf
 from app.storage.base import ObjectStorage
 
@@ -55,7 +57,10 @@ ShortTitle = Annotated[
     ),
 ]
 Label = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=60)]
-MAX_ADDED_UNITS = 64  # matches document_added_units_check (migration 0008)
+CollectionRef = Annotated[
+    str, StringConstraints(strip_whitespace=True, min_length=1, max_length=1700)
+]
+MAX_ADDED_UNITS = 64  # both lists together; matches document_added_units_check (0009)
 
 
 class DocumentMetadata(BaseModel):
@@ -69,23 +74,32 @@ class DocumentMetadata(BaseModel):
     issuing_body: Line
     edition_label: Label
     edition_date: date
+    # Exactly one collection: a path ("Law > Constitution") or its id. Browsing only.
+    collection: CollectionRef
     classification: Classification = Classification.PUBLIC
     audience: Audience = Audience.TENANT
     # The owning unit: its whole subtree sees a unit_subtree document.
     audience_unit_id: uuid.UUID | None = None
-    # Units added explicitly (HQ, for example); each grants its own members only. No
-    # automatic upward inheritance (owner, 2026-12-13).
+    # Units added explicitly; no automatic upward inheritance (owner, 2026-12-13).
+    # This unit only (the default kind):
     audience_added_unit_ids: tuple[uuid.UUID, ...] = Field(default=(), max_length=MAX_ADDED_UNITS)
+    # This unit and every unit below it (HQ here = the whole tenant):
+    audience_added_subtree_unit_ids: tuple[uuid.UUID, ...] = Field(
+        default=(), max_length=MAX_ADDED_UNITS
+    )
     version_label: Label = Field(default="v1")
 
     @model_validator(mode="after")
     def _check(self) -> Self:
         if (self.audience is Audience.UNIT_SUBTREE) != (self.audience_unit_id is not None):
             raise ValueError("audience_unit_id is required for unit_subtree and only then")
-        if self.audience_added_unit_ids and self.audience is not Audience.UNIT_SUBTREE:
-            raise ValueError("audience_added_unit_ids is only for unit_subtree documents")
-        if len(set(self.audience_added_unit_ids)) != len(self.audience_added_unit_ids):
-            raise ValueError("audience_added_unit_ids lists a unit twice")
+        added = self.audience_added_unit_ids + self.audience_added_subtree_unit_ids
+        if added and self.audience is not Audience.UNIT_SUBTREE:
+            raise ValueError("added units are only for unit_subtree documents")
+        if len(set(added)) != len(added):
+            raise ValueError("added units list a unit twice")
+        if len(added) > MAX_ADDED_UNITS:
+            raise ValueError(f"at most {MAX_ADDED_UNITS} added units")
         if self.edition_date > datetime.now(UTC).date():
             raise ValueError("edition_date cannot be in the future")
         return self
@@ -93,6 +107,31 @@ class DocumentMetadata(BaseModel):
 
 class UploadNotAllowedError(PermissionError):
     pass
+
+
+class ShortTitleTakenError(ValueError):
+    """The short title is used by a document this uploader may not be able to see."""
+
+    def __init__(self) -> None:
+        super().__init__("This short title is already in use. Choose another.")
+
+
+SHORT_TITLE_CONSTRAINT = "document_tenant_id_short_title_key"
+
+
+def _is_short_title_clash(exc: IntegrityError) -> bool:
+    cause = getattr(exc.orig, "__cause__", None)
+    return getattr(cause, "constraint_name", None) == SHORT_TITLE_CONSTRAINT
+
+
+class MetadataConflictError(ValueError):
+    """A new version may not change who can read the document, or where it is filed."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "This document already exists with a different classification, audience or "
+            "collection. A curator with documents.decide changes those."
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -138,6 +177,7 @@ async def register_upload(
     if allowed is not True:
         raise UploadNotAllowedError("the uploader may not upload documents")
     tenant_id = await _current_tenant(session)
+    collection_id = resolve(metadata.collection, await collection_index(session))
 
     document_id = (
         await session.execute(
@@ -147,6 +187,26 @@ async def register_upload(
     ).scalar_one_or_none()
 
     if document_id is not None:
+        current = (
+            await session.execute(
+                text(
+                    "SELECT classification::text, audience::text, audience_unit_id, "
+                    "audience_added_unit_ids, audience_added_subtree_unit_ids, collection_id "
+                    "FROM content.document WHERE id = :d"
+                ),
+                {"d": document_id},
+            )
+        ).one()
+        wanted = (
+            metadata.classification.value,
+            metadata.audience.value,
+            metadata.audience_unit_id,
+            list(metadata.audience_added_unit_ids),
+            list(metadata.audience_added_subtree_unit_ids),
+            collection_id,
+        )
+        if tuple(current) != wanted:
+            raise MetadataConflictError
         existing = (
             await session.execute(
                 text(
@@ -163,32 +223,41 @@ async def register_upload(
             )
     else:
         document_id = uuid7()
-        await session.execute(
-            text(
-                "INSERT INTO content.document (id, tenant_id, title, short_title, doc_type, "
-                "issuing_body, classification, audience, audience_unit_id, "
-                "audience_added_unit_ids, edition_label, edition_date, created_by) "
-                "VALUES (:id, :t, :title, :short, CAST(:doc_type AS content.doc_type), "
-                ":issuer, CAST(:cls AS content.classification), "
-                "CAST(:aud AS content.audience), :aud_unit, CAST(:aud_added AS uuid[]), "
-                ":ed_label, :ed_date, :by)"
-            ),
-            {
-                "id": document_id,
-                "t": tenant_id,
-                "title": metadata.title,
-                "short": metadata.short_title,
-                "doc_type": metadata.doc_type.value,
-                "issuer": metadata.issuing_body,
-                "cls": metadata.classification.value,
-                "aud": metadata.audience.value,
-                "aud_unit": metadata.audience_unit_id,
-                "aud_added": list(metadata.audience_added_unit_ids),
-                "ed_label": metadata.edition_label,
-                "ed_date": metadata.edition_date,
-                "by": uploader_id,
-            },
-        )
+        try:
+            await session.execute(
+                text(
+                    "INSERT INTO content.document (id, tenant_id, title, short_title, doc_type, "
+                    "issuing_body, classification, audience, audience_unit_id, "
+                    "audience_added_unit_ids, audience_added_subtree_unit_ids, edition_label, "
+                    "edition_date, created_by, collection_id) "
+                    "VALUES (:id, :t, :title, :short, CAST(:doc_type AS content.doc_type), "
+                    ":issuer, CAST(:cls AS content.classification), "
+                    "CAST(:aud AS content.audience), :aud_unit, CAST(:aud_added AS uuid[]), "
+                    "CAST(:aud_subtree AS uuid[]), :ed_label, :ed_date, :by, :collection)"
+                ),
+                {
+                    "id": document_id,
+                    "t": tenant_id,
+                    "title": metadata.title,
+                    "short": metadata.short_title,
+                    "doc_type": metadata.doc_type.value,
+                    "issuer": metadata.issuing_body,
+                    "cls": metadata.classification.value,
+                    "aud": metadata.audience.value,
+                    "aud_unit": metadata.audience_unit_id,
+                    "aud_added": list(metadata.audience_added_unit_ids),
+                    "aud_subtree": list(metadata.audience_added_subtree_unit_ids),
+                    "collection": collection_id,
+                    "ed_label": metadata.edition_label,
+                    "ed_date": metadata.edition_date,
+                    "by": uploader_id,
+                },
+            )
+        except IntegrityError as exc:
+            # Same message whether or not the uploader can see that document (rule 10).
+            if _is_short_title_clash(exc):
+                raise ShortTitleTakenError from None
+            raise
 
     version_id, job_id = uuid7(), uuid7()
     key = original_key(tenant_id, document_id, version_id)
@@ -234,6 +303,10 @@ async def register_upload(
             if metadata.audience_unit_id is None
             else str(metadata.audience_unit_id),
             "audience_added_unit_ids": [str(u) for u in metadata.audience_added_unit_ids],
+            "audience_added_subtree_unit_ids": [
+                str(u) for u in metadata.audience_added_subtree_unit_ids
+            ],
+            "collection_id": str(collection_id),
         },
     )
     return Registration(document_id, version_id, job_id, scanned.page_count, scanned.sha256, False)

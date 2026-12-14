@@ -14,6 +14,9 @@ from app.storage.local import LocalStorage
 from tests.conftest import active_user, set_tenant
 from tests.ingest.pdfs import merge_pdfs, scanned_pdf, text_pdf
 from tests.ingest.test_register import grant
+from tests.world import ensure_collection
+
+JOB_COLLECTION = "Page split tests"
 
 pytestmark = pytest.mark.integration
 
@@ -35,6 +38,7 @@ async def gps(owner: asyncpg.Connection) -> uuid.UUID:
 async def curator(owner: asyncpg.Connection, gps: uuid.UUID) -> uuid.UUID:
     user = await active_user(owner, gps)
     await grant(owner, gps, user, ["documents.upload"])
+    await ensure_collection(owner, gps, JOB_COLLECTION)
     return user
 
 
@@ -54,6 +58,7 @@ async def upload(
             "issuing_body": "Parliament of Ghana",
             "edition_label": "Act 30",
             "edition_date": "1960-01-01",
+            "collection": JOB_COLLECTION,
         }
     )
     async with tenant_session(TenantContext(tenant_id=gps, user_id=curator)) as session:

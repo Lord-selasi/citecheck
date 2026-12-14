@@ -6,7 +6,10 @@ rows 1-8 half done. Units are named in the CSV (exact unit name, or the unit id)
 that matches no unit, or several, is an error, never a guess.
 
 The CSV columns are the metadata fields plus `file`. Unknown columns are rejected, like
-unknown metadata fields. Lists (audience_added_units) are separated by semicolons.
+unknown metadata fields. Lists (audience_added_units: this unit only;
+audience_added_subtrees: this unit and every unit below it) are separated by semicolons.
+`collection` is a path ("Law > Constitution") or a collection id; it must already exist
+(`make collection`), so a typo cannot create a stray folder.
 """
 
 import csv
@@ -19,6 +22,8 @@ from typing import Final
 
 from pydantic import ValidationError
 
+from app.ingest.collections import CollectionError
+from app.ingest.collections import resolve as resolve_collection
 from app.ingest.register import DocumentMetadata
 
 MANIFEST_NAME: Final = "metadata.csv"
@@ -33,12 +38,14 @@ REQUIRED_COLUMNS: Final = (
     "issuing_body",
     "edition_label",
     "edition_date",
+    "collection",
 )
 OPTIONAL_COLUMNS: Final = (
     "classification",
     "audience",
     "audience_unit",
     "audience_added_units",
+    "audience_added_subtrees",
     "version_label",
 )
 
@@ -101,7 +108,10 @@ def _file_path(sources: Path, name: str) -> Path:
 
 
 def read_manifest(
-    sources: Path, raw: bytes, units: Mapping[str, list[uuid.UUID]]
+    sources: Path,
+    raw: bytes,
+    units: Mapping[str, list[uuid.UUID]],
+    collections: Mapping[str, list[uuid.UUID]],
 ) -> tuple[list[ManifestRow], list[ManifestError]]:
     """Parse and check every row. Rows are returned only if there are no errors at all."""
     if len(raw) > MAX_MANIFEST_BYTES:
@@ -158,19 +168,27 @@ def read_manifest(
             except _UnitError as exc:
                 row_errors.append(ManifestError(line, "audience_unit", str(exc)))
             del fields["audience_unit"]
-        if "audience_added_units" in fields:
+        for column, field in (
+            ("audience_added_units", "audience_added_unit_ids"),
+            ("audience_added_subtrees", "audience_added_subtree_unit_ids"),
+        ):
+            if column not in fields:
+                continue
             added: list[uuid.UUID] = []
-            for part in cells["audience_added_units"].split(";"):
+            for part in cells[column].split(";"):
                 if not part.strip():
                     continue
                 try:
                     added.append(_resolve_unit(part, units))
                 except _UnitError as exc:
-                    row_errors.append(
-                        ManifestError(line, "audience_added_units", f"{part.strip()}: {exc}")
-                    )
-            fields["audience_added_unit_ids"] = added
-            del fields["audience_added_units"]
+                    row_errors.append(ManifestError(line, column, f"{part.strip()}: {exc}"))
+            fields[field] = added
+            del fields[column]
+        if "collection" in fields:
+            try:
+                fields["collection"] = str(resolve_collection(cells["collection"], collections))
+            except CollectionError as exc:
+                row_errors.append(ManifestError(line, "collection", str(exc)))
         try:
             metadata = DocumentMetadata.model_validate(fields)
         except ValidationError as exc:

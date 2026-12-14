@@ -28,11 +28,13 @@ corpus.
 document of their tenant (or a shared national document) when its classification is at or
 below the user's clearance **and** its audience is the whole tenant, or the user's unit is
 inside the subtree of the document's owning (audience) unit, or the user's unit is one the
-curator added to the document's audience explicitly (that unit's own members, not its
-subtree). There is no automatic upward inheritance: HQ sees a unit-only document only when
+curator added to the document's audience explicitly: as "this unit only" (the default)
+or "this unit and all units below it" (adding HQ that way equals a whole-tenant audience
+and needs the same approval and audit entry). There is no automatic upward inheritance: HQ sees a unit-only document only when
 added (owner, 2026-12-13). GPS documents default to audience =
 tenant (all police) and classification `public`; curators may make a document unit-only.
 Unit-only documents never leak (§7.7). A unit transfer ends access at once (§9.2a).
+Collections (§5.2) organise documents for browsing and never affect access.
 
 **Not in the prototype:** other agencies, Kubernetes, second region, Vault, self-hosted
 LLM, local languages, HR system integration (an admin endpoint stands in), native app.
@@ -203,7 +205,8 @@ IDs: UUID v7 generated in the app. Times: `timestamptz` UTC. Enums as PostgreSQL
 | Table | Columns (key ones) | Notes |
 | --- | --- | --- |
 | `tenant` | id, code (unique), name, status, settings jsonb, created_at | Seed one: GPS |
-| `document` | id, tenant_id (null = shared national doc), title, short_title, doc_type, issuing_body, classification, audience (default tenant), audience_unit_id (the owning unit), audience_added_unit_ids uuid[], status, edition_label, edition_date, created_by, approved_by, created_at | `(tenant_id, short_title)` unique. audience_unit_id set iff audience = unit_subtree, same tenant; audience_added_unit_ids (same tenant, ≤ 64) only on unit_subtree documents, each granting that unit's own members (M1.0h); shared docs are always audience = tenant. Changing audience, units or classification needs `documents.decide` and an `audience_change` audit_event (M1.0g). `status` is derived from its versions (maintained by trigger; rules confirmed in M1) |
+| `collection` | id, tenant_id (null = shared), parent_id, name, name_key (lower(name), generated), created_at | Folder tree for browsing, search scope, per-collection offline packs and eval results (owner, 2026-12-13; M1.0i). **Never affects access.** Sibling names unique ignoring case; no `>` or control characters (paths are written "Law > Constitution"); ≤ 16 levels, no cycles. A tenant collection may sit under its own or a shared collection; a shared one only under a shared one. Writes need `documents.decide` (shared rows: platform_admin) and a `collection_change` audit_event. `app.collection_subtree(id)` returns a collection and everything below it |
+| `document` | id, tenant_id (null = shared national doc), title, short_title, doc_type, issuing_body, classification, audience (default tenant), audience_unit_id (the owning unit), audience_added_unit_ids uuid[], audience_added_subtree_unit_ids uuid[], collection_id, status, edition_label, edition_date, created_by, approved_by, created_at | `(tenant_id, short_title)` unique. audience_unit_id set iff audience = unit_subtree, same tenant; added units (same tenant, ≤ 64 across both lists, a unit in one list only) only on unit_subtree documents: audience_added_unit_ids grants that unit's own members (M1.0h), audience_added_subtree_unit_ids that unit and every unit below it (M1.0i); collection_id: exactly one collection, same tenant or shared (a shared document only in a shared collection); moving needs `documents.decide` and a `collection_change` audit_event; a new version cannot change classification, audience or collection; shared docs are always audience = tenant. Changing audience, units or classification needs `documents.decide` and an `audience_change` audit_event (M1.0g). `status` is derived from its versions (maintained by trigger; rules confirmed in M1) |
 | `document_version` | id, document_id, tenant_id, status (doc_status), version_label, effective_from, effective_to, source_s3_key, sha256, page_count, ocr_used, ocr_mean_confidence, published_at, superseded_by, uploaded_by (M1.0e: acting user; cannot publish own tenant version) | sha256 unique per document. **Status lives here** (owner decision J); publishing a new version sets the previous published version to `superseded` |
 | `page` | id, version_id, tenant_id, page_no, image_s3_key, has_text_layer, ocr_engine, ocr_confidence, reviewed_by, reviewed_at | One row per page |
 | `section` | id, version_id, tenant_id, parent_id, path, number, heading, ordinal, page_start, page_end | `(version_id, path)` unique |
@@ -265,7 +268,7 @@ Audit actions (minimum): login, login_failed, invite_created, invite_redeemed, d
 device_revoked, user_deactivated, view_source, view_page_image, upload, approve, publish,
 retire, withdraw, role_change, log_read_investigation, export_requested, export_approved,
 config_change, pii_filter_failure, validation_failure_burst, platform_admin_write,
-export_rejected, audience_change, unit_transfer, clearance_change.
+export_rejected, audience_change, unit_transfer, clearance_change, collection_change.
 
 ### 5.6 Database roles and RLS
 
@@ -314,7 +317,7 @@ CREATE POLICY chunk_read ON content.chunk AS RESTRICTIVE FOR SELECT USING (
 - **Audience and clearance (owner rules 3, 10; M1.0g).** RESTRICTIVE `document_access`
   policy on `document`: `classification <= app.reader_clearance() AND (audience_unit_id IS
   NULL OR audience_unit_id = ANY(app.reader_unit_path()) OR app.reader_unit() =
-  ANY(audience_added_unit_ids))`, or `app.reader_sees_all()`. The new row of an UPDATE must
+  ANY(audience_added_unit_ids) OR audience_added_subtree_unit_ids && app.reader_unit_path())`, or `app.reader_sees_all()`. The new row of an UPDATE must
   stay readable by the writer, so a curator cannot classify above their own clearance.
   Every table below a document (`document_version`, `page`, `section`, `chunk`,
   `chunk_enrichment`, `ocr_correction`, `ingestion_job`, `approval`) has a RESTRICTIVE
@@ -337,8 +340,8 @@ Runs in `worker`. Triggered by `POST /v1/admin/documents`. Each step writes to
 
 1. **Register**: metadata, entered by the uploader for each document (upload form, or a
    `metadata.csv` row in a bulk upload): title, short_title, doc_type, issuing_body,
-   edition_label, edition_date, classification, audience (owning unit and any added
-   units). A bulk manifest is checked in full before any file is ingested; units are
+   edition_label, edition_date, collection (path or id; must exist), classification,
+   audience (owning unit and any added units, each "this unit only" or "and below"). A bulk manifest is checked in full before any file is ingested; units are
    named exactly or by id, never guessed. Compute SHA-256. Store original in S3
    `originals/{tenant}/{document}/{version}.pdf`.
 2. **Scan**: file type by magic bytes (`%PDF`), ≤ 200 MB, reject encrypted PDFs, strip
@@ -420,7 +423,9 @@ resolve pronouns from the last 3 turns; output JSON `{"query": "..."}`. Never an
 One SQL statement (RLS applies): cosine vector top 30 (`embedding <=> $q`), keyword top 30
 (`websearch_to_tsquery('english', $text)` ranked by `ts_rank_cd`), reciprocal rank fusion,
 return 40. Exact references in the question ("section 96", "article 14") additionally
-boost chunks whose `heading_path` contains that number.
+boost chunks whose `heading_path` contains that number. Optional search scope ("search only
+in X"): restrict to documents in `app.collection_subtree(X)`; scope narrows, RLS still
+decides access. A scoped refusal says nothing about documents outside the scope.
 
 ### 7.4 Rerank and expand
 
@@ -669,7 +674,8 @@ never the exception message (owner decision 2).
 
 | Method | Path | Notes |
 | --- | --- | --- |
-| POST | /v1/ask | body `{conversation_id?, question, input_mode, speak}` → SSE |
+| POST | /v1/ask | body `{conversation_id?, question, input_mode, speak, collection_id?}` → SSE; `collection_id` = search scope (§7.3) |
+| GET | /v1/collections | the collection tree (own tenant + shared), for browsing and scope pickers; no document counts |
 | GET | /v1/conversations, /v1/conversations/{id} | own, 30 days |
 | GET | /v1/sources/{chunk_id} | text, heading_path, version, pages, highlight offsets |
 | GET | /v1/sources/{version_id}/pages/{n} | page image, watermarked with service number |
@@ -702,6 +708,7 @@ Opus audio per sentence after its `sentence` message; then `done`.
 POST /v1/admin/invitations · POST /v1/admin/users/{id}/deactivate · POST /v1/admin/hr-roster ·
 GET/POST /v1/admin/users, /roles, /devices · POST /v1/admin/documents (multipart) ·
 POST /v1/admin/documents/bulk (multipart: PDFs + metadata.csv) ·
+POST/PATCH /v1/admin/collections (create, rename, move; `documents.decide`) · PATCH /v1/admin/documents/{id} `{collection_id | audience fields | classification}` ·
 GET /v1/admin/jobs/{id} · GET /v1/admin/versions/{id}/review · POST /v1/admin/pages/{id}/correction ·
 POST /v1/admin/pages/{id}/textract (curator re-run of a flagged page) · POST /v1/admin/pages/{id}/signoff ·
 POST /v1/admin/versions/{id}/decision `{approve|reject|publish|retire|withdraw, note}` ·
@@ -734,7 +741,9 @@ retries with exponential backoff (max 5), unsent question kept in IndexedDB (enc
 
 - Contents: published chunk text, heading paths, section tree, document metadata for the
   tenant + shared docs **that the user may read** (clearance and audience, §1); MiniSearch
-  index. No page images, no history. Packs are built per access scope (§11).
+  index. No page images, no history. Packs are built per access scope (§11) and per
+  collection: the officer chooses which collections to download (owner, 2026-12-13); a
+  collection's pack holds its whole subtree.
 - Unit transfer (owner rule 11): the manifest carries `access_epoch`; when the server's
   epoch differs, the next sync deletes the pack and downloads one without the old unit's
   documents.
@@ -779,7 +788,9 @@ retries with exponential backoff (max 5), unsent question kept in IndexedDB (enc
 | Access leaks | 0 |
 | Latency p90 first verified words | ≤ 6 s text, ≤ 9 s voice (≤ 5 / ≤ 8) |
 
-A change that reduces any metric must be reported with the before/after numbers.
+Results are also reported per collection (golden questions are tagged by the collection
+of their expected chunks). A change that reduces any metric must be reported with the
+before/after numbers.
 
 ---
 
