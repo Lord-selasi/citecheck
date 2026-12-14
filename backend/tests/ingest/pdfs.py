@@ -2,7 +2,7 @@
 
 import io
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFont
 
 
 def _escape(text: str) -> str:
@@ -64,6 +64,24 @@ def scanned_pdf(lines: list[str]) -> bytes:
         draw.text((100, 100 + 30 * i), line, fill=0)
     buffer = io.BytesIO()
     image.save(buffer, format="PDF", resolution=150)
+    return buffer.getvalue()
+
+
+def realistic_scan_pdf(lines: list[str], *, angle: float = 0.0, blank: bool = False) -> bytes:
+    """An image-only A4 page at 300 DPI with about 10 pt text, optionally skewed.
+
+    scanned_pdf's bitmap font is about 5 pt, far below real documents; OCR tests use this.
+    """
+    image = Image.new("L", (2480, 3508), 255)
+    if not blank:
+        draw = ImageDraw.Draw(image)
+        font = ImageFont.load_default(size=42)
+        for i, line in enumerate(lines):
+            draw.text((250, 300 + 70 * i), line, fill=0, font=font)
+    if angle:
+        image = image.rotate(angle, fillcolor=255)
+    buffer = io.BytesIO()
+    image.save(buffer, format="PDF", resolution=300.0)
     return buffer.getvalue()
 
 

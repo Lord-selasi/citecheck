@@ -70,6 +70,8 @@ class Settings(BaseSettings):
 
     # --- ingestion -------------------------------------------------------------
     ocr_confidence_min: float = Field(default=0.90, ge=0, le=1)
+    # Docling model weights baked into the worker image (backend/Dockerfile, stage ingest).
+    docling_artifacts_path: str = "/opt/docling-models"
 
     # --- request limits (SPEC §9.4) --------------------------------------------
     max_json_body_bytes: int = Field(default=16_384, ge=1024)

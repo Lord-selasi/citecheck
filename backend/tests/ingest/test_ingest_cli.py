@@ -1,4 +1,4 @@
-"""BUILD_PLAN M1.11: `make ingest` runs registration and page split for one PDF."""
+"""BUILD_PLAN M1.11: `make ingest` runs registration, page split and extraction."""
 
 import json
 import uuid
@@ -61,10 +61,13 @@ async def test_ingest_registers_and_splits(
     out = capsys.readouterr().out
     assert "registered: document" in out
     assert "page split: 1 pages (1 with text layer, 0 need OCR), 1 newly stored" in out
+    assert "extraction: 1 text pages, 0 OCR pages, 0 below 0.90 confidence" in out
+    assert "job status: chunking" in out
     assert await ingest.run(doc, meta, service_number) == 0
     again = capsys.readouterr()
     assert "already registered" in again.out
-    assert "0 newly stored" in again.out
+    assert "page split" not in again.out  # nothing left to redo
+    assert "job status: chunking" in again.out
     assert "station diary" not in (again.out + again.err).lower()
 
 

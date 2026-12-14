@@ -14,16 +14,28 @@ import hashlib
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
+from functools import lru_cache
+from typing import TYPE_CHECKING, Any
 
 import orjson
 from sqlalchemy import text
 
 from app.core.db import SystemJob, system_session
 from app.core.ids import uuid7
-from app.ingest.pages import PageText, RenderedPage, page_texts, render_pages, system_words
+from app.ingest.extraction import ExtractionFailedError, PageExtraction, extraction_key
+from app.ingest.pages import (
+    RENDER_DPI,
+    PageText,
+    RenderedPage,
+    page_texts,
+    render_pages,
+    system_words,
+)
 from app.ingest.scan import PdfRejectedError, scan_pdf
 from app.storage.base import ObjectNotFoundError, ObjectStorage
+
+if TYPE_CHECKING:
+    from app.ingest.docling_engine import DoclingEngine
 
 
 class JobFailure(enum.StrEnum):
@@ -33,6 +45,7 @@ class JobFailure(enum.StrEnum):
     ORIGINAL_CHANGED = "original_changed"
     ORIGINAL_REJECTED = "original_rejected"
     PAGE_COUNT_MISMATCH = "page_count_mismatch"
+    EXTRACTION_FAILED = "extraction_failed"
 
 
 class JobStateError(RuntimeError):
@@ -161,3 +174,194 @@ async def run_page_split(storage: ObjectStorage, job_id: uuid.UUID) -> PageSplit
         ),
     )
     return result
+
+
+# ---- SPEC §6 steps 4-5: extraction ---------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class ExtractionResult:
+    pages: int
+    text_pages: int
+    ocr_pages: int
+    flagged_pages: int
+    newly_extracted: int
+
+
+@lru_cache(maxsize=1)
+def docling_engine(artifacts_path: str) -> "DoclingEngine":
+    """One engine per worker process: loading the models takes several seconds."""
+    from app.ingest.docling_engine import DoclingEngine  # worker-only dependency
+
+    return DoclingEngine(artifacts_path)
+
+
+async def _record_extraction(
+    storage: ObjectStorage,
+    key: str,
+    page_id: uuid.UUID,
+    extraction: PageExtraction,
+) -> None:
+    async with system_session(SystemJob.INGESTION) as session:
+        # The object first, inside the row's transaction: a failed put rolls the row back,
+        # and a row marked extracted always has its object.
+        await storage.put(key, extraction.model_dump_json().encode(), "application/json")
+        await session.execute(
+            text(
+                "UPDATE content.page SET ocr_engine = :engine, ocr_confidence = :confidence "
+                "WHERE id = :id"
+            ),
+            {
+                "id": page_id,
+                "engine": extraction.engine,
+                "confidence": extraction.ocr_confidence,
+            },
+        )
+
+
+async def run_extraction(
+    storage: ObjectStorage,
+    job_id: uuid.UUID,
+    *,
+    engine: "DoclingEngine",
+    ocr_confidence_min: float,
+) -> ExtractionResult:
+    """Text-layer pages through Docling, scanned pages through cleaning + Docling OCR.
+
+    Pages already extracted (ocr_engine set) are skipped, so a re-run after an interruption
+    continues where it stopped. Ends in needs_ocr_review when any OCR page scores below
+    `ocr_confidence_min` (owner quality gate, 2026-12-13), else chunking.
+    """
+    async with system_session(SystemJob.INGESTION) as session:
+        row = (
+            await session.execute(
+                text(
+                    "SELECT j.status, v.id, v.document_id, v.tenant_id, v.source_s3_key, "
+                    "v.sha256 FROM content.ingestion_job j "
+                    "JOIN content.document_version v ON v.id = j.version_id WHERE j.id = :id"
+                ),
+                {"id": job_id},
+            )
+        ).one_or_none()
+        if row is None:
+            raise JobStateError("ingestion job not found")
+        status, version_id, document_id, tenant_id, key, sha256 = row
+        if status != "extracting":
+            raise JobStateError(f"extraction cannot run on a job in status {status}")
+        pages = (
+            await session.execute(
+                text(
+                    "SELECT id, page_no, image_s3_key, has_text_layer, ocr_engine IS NOT NULL "
+                    "FROM content.page WHERE version_id = :v ORDER BY page_no"
+                ),
+                {"v": version_id},
+            )
+        ).all()
+    if not pages:
+        raise JobStateError("extraction needs the page split first")
+
+    await _set_status(job_id, "extracting", _log_entry("extract", state="started"))
+    todo_text = [p for p in pages if p[3] and not p[4]]
+    todo_ocr = [p for p in pages if not p[3] and not p[4]]
+    newly = 0
+
+    if todo_text:
+        try:
+            data = await storage.get(key)
+        except ObjectNotFoundError:
+            await _set_status(
+                job_id,
+                "failed",
+                _log_entry("extract", state="failed"),
+                error=JobFailure.ORIGINAL_MISSING,
+            )
+            raise
+        if hashlib.sha256(data).hexdigest() != sha256:
+            await _set_status(
+                job_id,
+                "failed",
+                _log_entry("extract", state="failed"),
+                error=JobFailure.ORIGINAL_CHANGED,
+            )
+            raise JobStateError(f"extraction failed: {JobFailure.ORIGINAL_CHANGED.value}")
+        by_no = {p[1]: p for p in todo_text}
+        try:
+            extracted = await asyncio.to_thread(engine.text_pages, data, sorted(by_no))
+        except ExtractionFailedError:
+            await _set_status(
+                job_id,
+                "failed",
+                _log_entry("extract", state="failed"),
+                error=JobFailure.EXTRACTION_FAILED,
+            )
+            raise
+        for extraction in extracted:
+            page = by_no[extraction.page_no]
+            await _record_extraction(
+                storage,
+                extraction_key(tenant_id, document_id, version_id, extraction.page_no),
+                page[0],
+                extraction,
+            )
+            newly += 1
+
+    for page in todo_ocr:
+        png = await storage.get(page[2])
+        try:
+            extraction = await asyncio.to_thread(engine.ocr_page, page[1], png, RENDER_DPI)
+        except ExtractionFailedError:
+            await _set_status(
+                job_id,
+                "failed",
+                _log_entry("extract", state="failed", page_no=page[1]),
+                error=JobFailure.EXTRACTION_FAILED,
+            )
+            raise
+        await _record_extraction(
+            storage,
+            extraction_key(tenant_id, document_id, version_id, page[1]),
+            page[0],
+            extraction,
+        )
+        newly += 1
+
+    async with system_session(SystemJob.INGESTION) as session:
+        flagged = (
+            await session.execute(
+                text(
+                    "SELECT count(*) FROM content.page WHERE version_id = :v "
+                    "AND NOT has_text_layer AND ocr_confidence < :min"
+                ),
+                {"v": version_id, "min": ocr_confidence_min},
+            )
+        ).scalar_one()
+    text_pages = sum(1 for p in pages if p[3])
+    result = ExtractionResult(len(pages), text_pages, len(pages) - text_pages, flagged, newly)
+    await _set_status(
+        job_id,
+        "needs_ocr_review" if flagged else "chunking",
+        _log_entry(
+            "extract",
+            state="done",
+            pages=result.pages,
+            text_pages=result.text_pages,
+            ocr_pages=result.ocr_pages,
+            flagged_pages=result.flagged_pages,
+            newly_extracted=result.newly_extracted,
+            ocr_confidence_min=ocr_confidence_min,
+        ),
+    )
+    return result
+
+
+async def job_status(job_id: uuid.UUID) -> str:
+    async with system_session(SystemJob.INGESTION) as session:
+        status = (
+            await session.execute(
+                text("SELECT status::text FROM content.ingestion_job WHERE id = :id"),
+                {"id": job_id},
+            )
+        ).scalar_one_or_none()
+    if status is None:
+        raise JobStateError("ingestion job not found")
+    return str(status)

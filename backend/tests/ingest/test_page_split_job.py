@@ -2,7 +2,6 @@
 
 import json
 import uuid
-from pathlib import Path
 
 import asyncpg
 import pytest
@@ -11,12 +10,9 @@ from app.core.db import TenantContext, tenant_session
 from app.ingest.job import JobStateError, page_image_key, run_page_split
 from app.ingest.register import DocumentMetadata, Registration, original_key, register_upload
 from app.storage.local import LocalStorage
-from tests.conftest import active_user, set_tenant
+from tests.conftest import set_tenant
+from tests.ingest.conftest import JOB_COLLECTION
 from tests.ingest.pdfs import merge_pdfs, scanned_pdf, text_pdf
-from tests.ingest.test_register import grant
-from tests.world import ensure_collection
-
-JOB_COLLECTION = "Page split tests"
 
 pytestmark = pytest.mark.integration
 
@@ -26,25 +22,6 @@ PAGE = [
     "the presence of the officer, or whom the officer reasonably suspects of having",
     "committed an offence, and shall inform that person of the reason for the arrest.",
 ]
-
-
-@pytest.fixture
-async def gps(owner: asyncpg.Connection) -> uuid.UUID:
-    tenant: uuid.UUID = await owner.fetchval("SELECT app.tenant_id_for_code('GPS')")
-    return tenant
-
-
-@pytest.fixture
-async def curator(owner: asyncpg.Connection, gps: uuid.UUID) -> uuid.UUID:
-    user = await active_user(owner, gps)
-    await grant(owner, gps, user, ["documents.upload"])
-    await ensure_collection(owner, gps, JOB_COLLECTION)
-    return user
-
-
-@pytest.fixture
-def storage(tmp_path: Path) -> LocalStorage:
-    return LocalStorage(tmp_path, b"k" * 32)
 
 
 async def upload(

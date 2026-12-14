@@ -22,7 +22,14 @@ from app.core.config import get_settings
 from app.core.db import SystemJob, TenantContext, dispose_engine, system_session, tenant_session
 from app.ingest.bulk import MANIFEST_NAME, read_manifest, unit_index
 from app.ingest.collections import CollectionError, collection_index
-from app.ingest.job import JobStateError, run_page_split
+from app.ingest.extraction import ExtractionFailedError
+from app.ingest.job import (
+    JobStateError,
+    docling_engine,
+    job_status,
+    run_extraction,
+    run_page_split,
+)
 from app.ingest.register import (
     DocumentMetadata,
     MetadataConflictError,
@@ -75,11 +82,29 @@ async def _ingest_one(
             f"document {reg.document_id} version {reg.version_id} job {reg.job_id} "
             f"({reg.page_count} pages, sha256 {reg.sha256[:12]}…)"
         )
-        result = await run_page_split(storage, reg.job_id)
-        print(
-            f"{prefix}page split: {result.pages} pages ({result.text_pages} with text layer, "
-            f"{result.scanned_pages} need OCR), {result.newly_stored} newly stored"
-        )
+        status = await job_status(reg.job_id)
+        if status in ("queued", "scanning", "extracting"):
+            split = await run_page_split(storage, reg.job_id)
+            print(
+                f"{prefix}page split: {split.pages} pages ({split.text_pages} with text layer, "
+                f"{split.scanned_pages} need OCR), {split.newly_stored} newly stored"
+            )
+            settings = get_settings()
+            engine = await asyncio.to_thread(docling_engine, settings.docling_artifacts_path)
+            extracted = await run_extraction(
+                storage,
+                reg.job_id,
+                engine=engine,
+                ocr_confidence_min=settings.ocr_confidence_min,
+            )
+            print(
+                f"{prefix}extraction: {extracted.text_pages} text pages, "
+                f"{extracted.ocr_pages} OCR pages, {extracted.flagged_pages} below "
+                f"{settings.ocr_confidence_min:.2f} confidence, "
+                f"{extracted.newly_extracted} newly extracted"
+            )
+            status = await job_status(reg.job_id)
+        print(f"{prefix}job status: {status}")
         return 0
     except PdfRejectedError as exc:
         print(f"{prefix}rejected: {exc}", file=sys.stderr)
@@ -94,6 +119,9 @@ async def _ingest_one(
     except JobStateError as exc:
         # JobStateError text is our own fixed wording (status or failure code).
         print(f"{prefix}job: {exc}", file=sys.stderr)
+        return EXIT_JOB_FAILED
+    except ExtractionFailedError:
+        print(f"{prefix}job: extraction failed", file=sys.stderr)
         return EXIT_JOB_FAILED
 
 

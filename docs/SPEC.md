@@ -110,7 +110,9 @@ structlog, tenacity, orjson, cryptography (PyCA; AES-GCM field encryption and Ed
 audit checkpoint signing; approved 2026-12-06).
 
 **Ingestion:** docling, pypdfium2, docling's built-in OCR engine (owner, 2026-12-13; not paddleocr), opencv-python-headless,
-Pillow, rapidfuzz.
+Pillow, rapidfuzz. Docling brings PyTorch and torchvision (CPU-only builds, from the
+PyTorch CPU index), numpy and RapidOCR; they are installed in the worker image only
+(owner, 2026-12-13), never in the api image.
 
 **Models service:** FlagEmbedding or sentence-transformers (BGE-M3 dense + sparse),
 bge-reranker-v2-m3 (via FlagEmbedding), presidio-analyzer, presidio-anonymizer,
@@ -351,8 +353,15 @@ Runs in `worker`. Triggered by `POST /v1/admin/documents`. Each step writes to
    layer per page (`has_text_layer` if ≥ 50 extractable chars and not garbage by
    dictionary-word ratio ≥ 0.6).
 4. **Text pages**: Docling layout-aware extraction (headings, numbered clauses, tables).
+   Each page's result is stored as JSON at `extracted/{tenant}/{document}/{version}/
+   {page}.json` (`app/ingest/extraction.py`: blocks in reading order with label, text,
+   list marker, heading level, table cells and box; OCR lines with confidence), next to
+   the page image.
 5. **Scanned pages** (owner, 2026-12-13): preprocess (deskew, denoise, contrast) →
-   Docling's built-in OCR with per-word confidence; each page's confidence is recorded.
+   Docling's built-in OCR (RapidOCR, PyTorch backend, CPU) with per-**line** confidence
+   (Docling reports text lines, not words); the page's mean confidence is recorded in
+   `page.ocr_confidence`; a page with no recognised text scores 0. Model weights are baked
+   into the worker image with pinned SHA-256s; the worker runs offline.
    Quality gate: a page with mean confidence < `OCR_CONFIDENCE_MIN` (0.90) is flagged
    (`needs_ocr_review`) and shown in the curator review screen, where the curator may
    re-run it with Textract `AnalyzeDocument` (layout). Textract is never called without
