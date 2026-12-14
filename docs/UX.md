@@ -205,6 +205,17 @@ in officer screens.
 | Storage cleared (iPhone) | "The offline documents were removed by your phone. Download them again on Wi-Fi." |
 | Logging notice (settings) | "Every question is stored securely for accountability. Supervisors see only totals. Individual questions are read only for a formal investigation." |
 
+### 6.3 Upload messages (curator screens and `make ingest`; owner-approved 2026-12-13)
+
+| Situation | Text |
+| --- | --- |
+| Not a PDF | "This file is not a PDF. Upload a PDF." |
+| Over 200 MB | "This file is larger than 200 MB. Split or compress it, then upload again." |
+| Encrypted | "This PDF is encrypted or password-protected. Upload an unprotected copy." |
+| Damaged | "This PDF is damaged and cannot be read. Re-save or re-scan it, then upload again." |
+| No pages | "This PDF has no pages." |
+| Bulk manifest has errors | "nothing was ingested; fix the errors above and run again." (after the list of errors, each with its line and column) |
+
 ---
 
 ## 7. States checklist (every officer screen must handle)

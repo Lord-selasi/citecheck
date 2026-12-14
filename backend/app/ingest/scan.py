@@ -25,13 +25,16 @@ class RejectReason(enum.StrEnum):
     EMPTY = "empty"
 
 
-# Shown to the curator (admin screens and `make ingest`); no UX.md wording exists for these.
+# Shown to the curator (admin screens and `make ingest`). Wording approved by the owner
+# 2026-12-13; UX.md §6.3 holds the same text.
 REJECT_MESSAGES: Final = {
-    RejectReason.NOT_PDF: "This file is not a PDF.",
-    RejectReason.TOO_LARGE: "This file is larger than 200 MB.",
+    RejectReason.NOT_PDF: "This file is not a PDF. Upload a PDF.",
+    RejectReason.TOO_LARGE: "This file is larger than 200 MB. Split or compress it, then "
+    "upload again.",
     RejectReason.ENCRYPTED: "This PDF is encrypted or password-protected. Upload an "
     "unprotected copy.",
-    RejectReason.MALFORMED: "This PDF is damaged and cannot be read.",
+    RejectReason.MALFORMED: "This PDF is damaged and cannot be read. Re-save or re-scan it, "
+    "then upload again.",
     RejectReason.EMPTY: "This PDF has no pages.",
 }
 

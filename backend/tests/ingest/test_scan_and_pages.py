@@ -107,3 +107,20 @@ def test_pages_render_to_png_at_200_dpi() -> None:
     assert png.startswith(b"\x89PNG\r\n\x1a\n")
     width = int.from_bytes(png[16:20], "big")
     assert width == round(595 * 200 / 72)
+
+
+def test_rejection_wording_is_the_approved_text() -> None:
+    """Owner-approved wording (2026-12-13), also in UX.md §6.3. Change both together."""
+    assert scan.REJECT_MESSAGES == {
+        RejectReason.NOT_PDF: "This file is not a PDF. Upload a PDF.",
+        RejectReason.TOO_LARGE: (
+            "This file is larger than 200 MB. Split or compress it, then upload again."
+        ),
+        RejectReason.ENCRYPTED: (
+            "This PDF is encrypted or password-protected. Upload an unprotected copy."
+        ),
+        RejectReason.MALFORMED: (
+            "This PDF is damaged and cannot be read. Re-save or re-scan it, then upload again."
+        ),
+        RejectReason.EMPTY: "This PDF has no pages.",
+    }
