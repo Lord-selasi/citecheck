@@ -55,6 +55,7 @@ ShortTitle = Annotated[
     ),
 ]
 Label = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=60)]
+MAX_ADDED_UNITS = 64  # matches document_added_units_check (migration 0008)
 
 
 class DocumentMetadata(BaseModel):
@@ -70,13 +71,21 @@ class DocumentMetadata(BaseModel):
     edition_date: date
     classification: Classification = Classification.PUBLIC
     audience: Audience = Audience.TENANT
+    # The owning unit: its whole subtree sees a unit_subtree document.
     audience_unit_id: uuid.UUID | None = None
+    # Units added explicitly (HQ, for example); each grants its own members only. No
+    # automatic upward inheritance (owner, 2026-12-13).
+    audience_added_unit_ids: tuple[uuid.UUID, ...] = Field(default=(), max_length=MAX_ADDED_UNITS)
     version_label: Label = Field(default="v1")
 
     @model_validator(mode="after")
     def _check(self) -> Self:
         if (self.audience is Audience.UNIT_SUBTREE) != (self.audience_unit_id is not None):
             raise ValueError("audience_unit_id is required for unit_subtree and only then")
+        if self.audience_added_unit_ids and self.audience is not Audience.UNIT_SUBTREE:
+            raise ValueError("audience_added_unit_ids is only for unit_subtree documents")
+        if len(set(self.audience_added_unit_ids)) != len(self.audience_added_unit_ids):
+            raise ValueError("audience_added_unit_ids lists a unit twice")
         if self.edition_date > datetime.now(UTC).date():
             raise ValueError("edition_date cannot be in the future")
         return self
@@ -157,11 +166,12 @@ async def register_upload(
         await session.execute(
             text(
                 "INSERT INTO content.document (id, tenant_id, title, short_title, doc_type, "
-                "issuing_body, classification, audience, audience_unit_id, edition_label, "
-                "edition_date, created_by) VALUES (:id, :t, :title, :short, "
-                "CAST(:doc_type AS content.doc_type), :issuer, "
-                "CAST(:cls AS content.classification), CAST(:aud AS content.audience), "
-                ":aud_unit, :ed_label, :ed_date, :by)"
+                "issuing_body, classification, audience, audience_unit_id, "
+                "audience_added_unit_ids, edition_label, edition_date, created_by) "
+                "VALUES (:id, :t, :title, :short, CAST(:doc_type AS content.doc_type), "
+                ":issuer, CAST(:cls AS content.classification), "
+                "CAST(:aud AS content.audience), :aud_unit, CAST(:aud_added AS uuid[]), "
+                ":ed_label, :ed_date, :by)"
             ),
             {
                 "id": document_id,
@@ -173,6 +183,7 @@ async def register_upload(
                 "cls": metadata.classification.value,
                 "aud": metadata.audience.value,
                 "aud_unit": metadata.audience_unit_id,
+                "aud_added": list(metadata.audience_added_unit_ids),
                 "ed_label": metadata.edition_label,
                 "ed_date": metadata.edition_date,
                 "by": uploader_id,
@@ -217,6 +228,12 @@ async def register_upload(
             "page_count": scanned.page_count,
             "edition_label": metadata.edition_label,
             "edition_date": metadata.edition_date.isoformat(),
+            "classification": metadata.classification.value,
+            "audience": metadata.audience.value,
+            "audience_unit_id": None
+            if metadata.audience_unit_id is None
+            else str(metadata.audience_unit_id),
+            "audience_added_unit_ids": [str(u) for u in metadata.audience_added_unit_ids],
         },
     )
     return Registration(document_id, version_id, job_id, scanned.page_count, scanned.sha256, False)

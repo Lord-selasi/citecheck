@@ -8,7 +8,7 @@ GITLEAKS_IMAGE := zricethezav/gitleaks:v8.30.1
 .PHONY: help env dev down logs migrate test lint ci secrets ingest eval e2e deploy
 
 help:
-	@echo "make dev | down | logs | migrate | test | lint | ci | secrets | ingest DOC=<pdf> META=<json> UPLOADER=<service no> | eval | e2e"
+	@echo "make dev | down | logs | migrate | test | lint | ci | secrets | ingest DOC=<pdf> META=<json> | SOURCES=<dir> UPLOADER=<service no> | eval | e2e"
 
 env:
 	@sh infra/local/init-env.sh
@@ -49,15 +49,23 @@ secrets:
 
 ci: lint test secrets
 
-# Needs the stack running (make dev). META is a JSON file with the SPEC §6 step 1 metadata.
+# Needs the stack running (make dev). One PDF with a metadata JSON file, or a folder of
+# PDFs with a metadata.csv (columns: see backend/app/ingest/bulk.py).
 ingest:
-	@test -n "$(DOC)" && test -n "$(META)" && test -n "$(UPLOADER)" || \
-	  { echo "usage: make ingest DOC=<pdf> META=<metadata.json> UPLOADER=<service number>"; exit 1; }
+	@test -n "$(UPLOADER)" && { { test -n "$(DOC)" && test -n "$(META)" && test -z "$(SOURCES)"; } || \
+	  { test -n "$(SOURCES)" && test -z "$(DOC)$(META)"; }; } || \
+	  { echo "usage: make ingest DOC=<pdf> META=<metadata.json> UPLOADER=<service number>"; \
+	    echo "       make ingest SOURCES=<folder with metadata.csv> UPLOADER=<service number>"; exit 1; }
+ifneq ($(SOURCES),)
+	$(COMPOSE) run --rm --no-deps -v "$(abspath $(SOURCES)):/ingest/sources:ro" \
+	  worker python -m scripts.ingest --sources /ingest/sources --uploader "$(UPLOADER)"
+else
 	$(COMPOSE) run --rm --no-deps \
 	  -v "$(abspath $(DOC)):/ingest/document.pdf:ro" \
 	  -v "$(abspath $(META)):/ingest/metadata.json:ro" \
 	  worker python -m scripts.ingest --doc /ingest/document.pdf \
 	  --meta /ingest/metadata.json --uploader "$(UPLOADER)"
+endif
 
 eval:
 	@echo "make eval arrives in M2 (BUILD_PLAN M2 task 9)." && exit 1

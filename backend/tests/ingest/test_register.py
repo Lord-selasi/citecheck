@@ -24,6 +24,7 @@ from tests.world import AuditSeq, audit_row
 
 pytestmark = pytest.mark.integration
 
+UNIT_X = uuid.uuid4()
 PAGE = [
     "4. Powers of arrest",
     "(1) A police officer may arrest without warrant a person who commits an offence",
@@ -204,6 +205,55 @@ async def test_rejected_file_leaves_nothing_behind(
     assert not stored_files(tmp_path)
 
 
+async def test_unit_document_with_added_units_is_recorded_and_audited(
+    owner: asyncpg.Connection, tenant: uuid.UUID, storage: LocalStorage
+) -> None:
+    async with owner.transaction():
+        await set_tenant(owner, tenant)
+        hq, region = uuid.uuid4(), uuid.uuid4()
+        await owner.execute(
+            "INSERT INTO identity.unit (id, tenant_id, parent_id, name) VALUES "
+            "($1, $3, NULL, 'HQ'), ($2, $3, $1, 'Region A')",
+            hq,
+            region,
+            tenant,
+        )
+        uploader = uuid.uuid4()
+        await owner.execute(
+            "INSERT INTO identity.app_user (id, tenant_id, service_number, display_name, "
+            "unit_id, status) VALUES ($1, $2, $3, 'Curator', $4, 'active')",
+            uploader,
+            tenant,
+            "C" + uploader.hex[-12:],
+            region,
+        )
+    await grant(owner, tenant, uploader, ["documents.upload"])
+    reg = await register(
+        tenant,
+        uploader,
+        storage,
+        text_pdf([PAGE]),
+        audience="unit_subtree",
+        audience_unit_id=region,
+        audience_added_unit_ids=[hq],
+    )
+    async with owner.transaction():
+        await set_tenant(owner, tenant)
+        await owner.execute("SELECT set_config('app.system_job', 'ingestion', true)")
+        doc = await owner.fetchrow(
+            "SELECT audience, audience_unit_id, audience_added_unit_ids "
+            "FROM content.document WHERE id = $1",
+            reg.document_id,
+        )
+        detail = await owner.fetchval(
+            "SELECT detail FROM audit.audit_event WHERE action = 'upload' AND target_id = $1",
+            str(reg.version_id),
+        )
+    assert (doc["audience"], doc["audience_unit_id"]) == ("unit_subtree", region)
+    assert doc["audience_added_unit_ids"] == [hq]
+    assert '"audience_added_unit_ids": ["' + str(hq) + '"]' in detail
+
+
 # ---- metadata validation (no database) ------------------------------------------------
 
 
@@ -218,6 +268,17 @@ async def test_rejected_file_leaves_nothing_behind(
         {"audience": "unit_subtree"},
         {"audience_unit_id": uuid.uuid4()},
         {"uploaded_by": str(uuid.uuid4())},
+        {"audience_added_unit_ids": [str(uuid.uuid4())]},
+        {
+            "audience": "unit_subtree",
+            "audience_unit_id": str(uuid.uuid4()),
+            "audience_added_unit_ids": [str(UNIT_X)] * 2,
+        },
+        {
+            "audience": "unit_subtree",
+            "audience_unit_id": str(uuid.uuid4()),
+            "audience_added_unit_ids": [str(uuid.uuid4()) for _ in range(65)],
+        },
     ],
     ids=[
         "blank-title",
@@ -228,6 +289,9 @@ async def test_rejected_file_leaves_nothing_behind(
         "unit-without-unit",
         "unit-without-audience",
         "unknown-field",
+        "added-units-on-tenant-document",
+        "added-unit-twice",
+        "too-many-added-units",
     ],
 )
 def test_bad_metadata_is_rejected(overrides: dict[str, object]) -> None:

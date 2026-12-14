@@ -90,3 +90,83 @@ async def test_ingest_unknown_uploader(
     doc, meta = files
     assert await ingest.run(doc, meta, "NOBODY") == ingest.EXIT_NOT_ALLOWED
     assert "no active user" in capsys.readouterr().err
+
+
+# ---- bulk: a folder of PDFs with metadata.csv (owner, 2026-12-13) ---------------------
+
+CSV_HEADER = "file,title,short_title,doc_type,issuing_body,edition_label,edition_date\n"
+
+
+def csv_row(file: str, short_title: str) -> str:
+    return f"{file},Station Procedures,{short_title},sop,Ghana Police Service,2021,2021-03-01\n"
+
+
+@pytest.fixture
+def sources(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    storage = LocalStorage(tmp_path / "storage", b"k" * 32)
+    monkeypatch.setattr(ingest, "build_storage", lambda _settings: storage)
+    folder = tmp_path / "sources"
+    folder.mkdir()
+    (folder / "a.pdf").write_bytes(text_pdf([["1. Diary", SECRET_LINE]]))
+    (folder / "b.pdf").write_bytes(text_pdf([["2. Cells", SECRET_LINE], [SECRET_LINE]]))
+    return folder
+
+
+async def test_bulk_ingests_every_row(
+    service_number: str, sources: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    tag = uuid.uuid4().hex[:8]
+    (sources / "metadata.csv").write_text(
+        CSV_HEADER + csv_row("a.pdf", f"A {tag}") + csv_row("b.pdf", f"B {tag}")
+    )
+    assert await ingest.run_bulk(sources, service_number) == 0
+    out = capsys.readouterr().out
+    assert f"line 2 (A {tag}): registered: document" in out
+    assert f"line 3 (B {tag}): page split: 2 pages" in out
+    assert "bulk: 2 of 2 ingested, 0 failed" in out
+    assert "diary" not in out.lower()
+
+
+async def test_bulk_with_a_bad_row_ingests_nothing(
+    owner: asyncpg.Connection,
+    service_number: str,
+    sources: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    tag = uuid.uuid4().hex[:8]
+    (sources / "metadata.csv").write_text(
+        CSV_HEADER + csv_row("a.pdf", f"A {tag}") + csv_row("missing.pdf", f"B {tag}")
+    )
+    assert await ingest.run_bulk(sources, service_number) == ingest.EXIT_REJECTED
+    err = capsys.readouterr().err
+    assert "metadata.csv line 3: file: no such file" in err
+    assert "nothing was ingested" in err
+    gps = await owner.fetchval("SELECT app.tenant_id_for_code('GPS')")
+    async with owner.transaction():
+        await owner.execute("SELECT set_config('app.tenant_id', $1, true)", str(gps))
+        await owner.execute("SELECT set_config('app.system_job', 'ingestion', true)")
+        found = await owner.fetchval(
+            "SELECT count(*) FROM content.document WHERE short_title = $1", f"A {tag}"
+        )
+    assert found == 0
+
+
+async def test_bulk_reports_a_rejected_file_and_carries_on(
+    service_number: str, sources: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    tag = uuid.uuid4().hex[:8]
+    (sources / "a.pdf").write_bytes(text_pdf([[SECRET_LINE]], encrypt=True))
+    (sources / "metadata.csv").write_text(
+        CSV_HEADER + csv_row("a.pdf", f"A {tag}") + csv_row("b.pdf", f"B {tag}")
+    )
+    assert await ingest.run_bulk(sources, service_number) == ingest.EXIT_SOME_FAILED
+    captured = capsys.readouterr()
+    assert f"line 2 (A {tag}): rejected: This PDF is encrypted" in captured.err
+    assert "bulk: 1 of 2 ingested, 1 failed" in captured.out
+
+
+async def test_bulk_without_manifest(
+    service_number: str, sources: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert await ingest.run_bulk(sources, service_number) == ingest.EXIT_REJECTED
+    assert "metadata.csv not found" in capsys.readouterr().err
