@@ -35,7 +35,7 @@ def files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
     storage = LocalStorage(tmp_path / "storage", b"k" * 32)
     monkeypatch.setattr(ingest, "build_storage", lambda _settings: storage)
     doc = tmp_path / "doc.pdf"
-    doc.write_bytes(text_pdf([["9. Station diary", SECRET_LINE]]))
+    doc.write_bytes(text_pdf([["1. Station diary", SECRET_LINE]]))
     meta = tmp_path / "meta.json"
     meta.write_text(
         json.dumps(
@@ -62,6 +62,7 @@ async def test_ingest_registers_and_splits(
     assert "registered: document" in out
     assert "page split: 1 pages (1 with text layer, 0 need OCR), 1 newly stored" in out
     assert "extraction: 1 text pages, 0 OCR pages, 0 below 0.90 confidence" in out
+    assert "targeted checks: 0 findings on 0 pages; 0 pages need curator sign-off" in out
     assert "job status: chunking" in out
     assert await ingest.run(doc, meta, service_number) == 0
     again = capsys.readouterr()
@@ -69,6 +70,18 @@ async def test_ingest_registers_and_splits(
     assert "page split" not in again.out  # nothing left to redo
     assert "job status: chunking" in again.out
     assert "station diary" not in (again.out + again.err).lower()
+
+
+async def test_ingest_reports_targeted_check_findings(
+    service_number: str, files: tuple[Path, Path], capsys: pytest.CaptureFixture[str]
+) -> None:
+    doc, meta = files
+    doc.write_bytes(text_pdf([["1. Station diary", SECRET_LINE], ["3. Cells", SECRET_LINE]]))
+    assert await ingest.run(doc, meta, service_number) == 0
+    out = capsys.readouterr().out
+    assert "targeted checks: 1 findings on 1 pages; 1 pages need curator sign-off" in out
+    assert "job status: needs_ocr_review" in out
+    assert "cells" not in out.lower()
 
 
 async def test_ingest_rejects_encrypted_pdf(

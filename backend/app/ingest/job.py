@@ -12,6 +12,7 @@ import asyncio
 import enum
 import hashlib
 import uuid
+from collections import Counter
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import lru_cache
@@ -22,6 +23,7 @@ from sqlalchemy import text
 
 from app.core.db import SystemJob, system_session
 from app.core.ids import uuid7
+from app.ingest.checks import CheckReport, checks_key, run_checks
 from app.ingest.extraction import ExtractionFailedError, PageExtraction, extraction_key
 from app.ingest.pages import (
     RENDER_DPI,
@@ -46,6 +48,7 @@ class JobFailure(enum.StrEnum):
     ORIGINAL_REJECTED = "original_rejected"
     PAGE_COUNT_MISMATCH = "page_count_mismatch"
     EXTRACTION_FAILED = "extraction_failed"
+    EXTRACTION_MISSING = "extraction_missing"
 
 
 class JobStateError(RuntimeError):
@@ -184,8 +187,11 @@ class ExtractionResult:
     pages: int
     text_pages: int
     ocr_pages: int
-    flagged_pages: int
+    flagged_pages: int  # OCR pages below the confidence threshold
     newly_extracted: int
+    check_findings: int  # targeted checks (SPEC §6 step 6)
+    check_pages: int  # pages with at least one finding
+    review_pages: int  # pages that need curator sign-off: either of the above
 
 
 @lru_cache(maxsize=1)
@@ -229,8 +235,9 @@ async def run_extraction(
     """Text-layer pages through Docling, scanned pages through cleaning + Docling OCR.
 
     Pages already extracted (ocr_engine set) are skipped, so a re-run after an interruption
-    continues where it stopped. Ends in needs_ocr_review when any OCR page scores below
-    `ocr_confidence_min` (owner quality gate, 2026-12-13), else chunking.
+    continues where it stopped. The targeted checks then run over every page. Ends in
+    needs_ocr_review when any OCR page scores below `ocr_confidence_min` (owner quality
+    gate, 2026-12-13) or any check flags a page, else chunking.
     """
     async with system_session(SystemJob.INGESTION) as session:
         row = (
@@ -326,20 +333,59 @@ async def run_extraction(
         newly += 1
 
     async with system_session(SystemJob.INGESTION) as session:
-        flagged = (
-            await session.execute(
-                text(
-                    "SELECT count(*) FROM content.page WHERE version_id = :v "
-                    "AND NOT has_text_layer AND ocr_confidence < :min"
-                ),
-                {"v": version_id, "min": ocr_confidence_min},
-            )
-        ).scalar_one()
-    text_pages = sum(1 for p in pages if p[3])
-    result = ExtractionResult(len(pages), text_pages, len(pages) - text_pages, flagged, newly)
+        low_confidence = set(
+            (
+                await session.execute(
+                    text(
+                        "SELECT page_no FROM content.page WHERE version_id = :v "
+                        "AND NOT has_text_layer AND ocr_confidence < :min"
+                    ),
+                    {"v": version_id, "min": ocr_confidence_min},
+                )
+            ).scalars()
+        )
+    try:
+        report = await _run_checks(
+            storage,
+            (tenant_id, document_id, version_id),
+            [p[1] for p in pages],
+            ocr_confidence_min,
+        )
+    except ObjectNotFoundError:
+        await _set_status(
+            job_id,
+            "failed",
+            _log_entry("checks", state="failed"),
+            error=JobFailure.EXTRACTION_MISSING,
+        )
+        raise
+    checked = set(report.flagged_pages)
     await _set_status(
         job_id,
-        "needs_ocr_review" if flagged else "chunking",
+        "extracting",
+        _log_entry(
+            "checks",
+            state="done",
+            findings=len(report.findings),
+            by_check=dict(sorted(Counter(f.check.value for f in report.findings).items())),
+            flagged_pages=sorted(checked),
+        ),
+    )
+    review = low_confidence | checked
+    text_pages = sum(1 for p in pages if p[3])
+    result = ExtractionResult(
+        pages=len(pages),
+        text_pages=text_pages,
+        ocr_pages=len(pages) - text_pages,
+        flagged_pages=len(low_confidence),
+        newly_extracted=newly,
+        check_findings=len(report.findings),
+        check_pages=len(checked),
+        review_pages=len(review),
+    )
+    await _set_status(
+        job_id,
+        "needs_ocr_review" if review else "chunking",
         _log_entry(
             "extract",
             state="done",
@@ -349,9 +395,27 @@ async def run_extraction(
             flagged_pages=result.flagged_pages,
             newly_extracted=result.newly_extracted,
             ocr_confidence_min=ocr_confidence_min,
+            review_pages=sorted(review),
         ),
     )
     return result
+
+
+async def _run_checks(
+    storage: ObjectStorage,
+    ids: tuple[uuid.UUID, uuid.UUID, uuid.UUID],
+    page_nos: list[int],
+    confidence_min: float,
+) -> CheckReport:
+    """SPEC §6 step 6 over every stored page of the version; the report is stored next to
+    the pages for the review screen. Numbering runs across pages, so all pages are read."""
+    extractions = [
+        PageExtraction.model_validate_json(await storage.get(extraction_key(*ids, page_no)))
+        for page_no in page_nos
+    ]
+    report = await asyncio.to_thread(run_checks, extractions, confidence_min=confidence_min)
+    await storage.put(checks_key(*ids), report.model_dump_json().encode(), "application/json")
+    return report
 
 
 async def job_status(job_id: uuid.UUID) -> str:

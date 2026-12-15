@@ -13,6 +13,7 @@ import pytest
 from PIL import Image
 
 from app.core.config import get_settings
+from app.ingest.checks import Check, CheckReport, checks_key
 from app.ingest.docling_engine import DoclingEngine, _runs
 from app.ingest.extraction import PageExtraction, Source, extraction_key
 from app.ingest.job import JobStateError, docling_engine, run_extraction, run_page_split
@@ -23,12 +24,12 @@ from tests.ingest.pdfs import merge_pdfs, realistic_scan_pdf, text_pdf
 from tests.ingest.test_page_split_job import job_row, upload
 
 TEXT_PAGE = [
-    "4. Powers of arrest",
+    "1. Powers of arrest",
     "(1) A police officer may arrest without warrant a person who commits an offence in",
     "the presence of the officer.",
 ]
 SCAN_LINES = [
-    "12. Detention",
+    "2. Detention",
     "(1) A person arrested shall be brought before a court within forty-eight hours.",
     "(2) Subject to subsection (1), the officer shall record the time of arrest.",
 ]
@@ -140,6 +141,7 @@ async def test_extraction_step_stores_pages_and_moves_on(
     result = await run_extraction(storage, job_id, engine=engine, ocr_confidence_min=0.9)
     assert (result.pages, result.text_pages, result.ocr_pages) == (2, 1, 1)
     assert (result.flagged_pages, result.newly_extracted) == (0, 2)
+    assert (result.check_findings, result.review_pages) == (0, 0)
     for page_no, source in ((1, Source.TEXT_LAYER), (2, Source.OCR)):
         stored = PageExtraction.model_validate_json(
             await storage.get(extraction_key(gps, document_id, version_id, page_no))
@@ -173,10 +175,43 @@ async def test_low_confidence_page_sends_job_to_review(
     pdf = merge_pdfs(text_pdf([TEXT_PAGE]), realistic_scan_pdf([], blank=True))
     job_id, _, _ = await extract_job(gps, curator, storage, engine, pdf)
     result = await run_extraction(storage, job_id, engine=engine, ocr_confidence_min=0.9)
-    assert result.flagged_pages == 1
+    assert (result.flagged_pages, result.review_pages) == (1, 1)
     job = await job_row(owner, gps, job_id)
     assert job["status"] == "needs_ocr_review"
     assert json.loads(job["step_log"])[-1]["flagged_pages"] == 1
+
+
+async def test_targeted_checks_flag_pages_and_store_their_report(
+    owner: asyncpg.Connection,
+    gps: uuid.UUID,
+    curator: uuid.UUID,
+    storage: LocalStorage,
+    engine: DoclingEngine,
+) -> None:
+    pdf = text_pdf([TEXT_PAGE, ["3. Bail", "(1) A person arrested may be granted bail."]])
+    job_id, document_id, version_id = await extract_job(gps, curator, storage, engine, pdf)
+    result = await run_extraction(storage, job_id, engine=engine, ocr_confidence_min=0.9)
+    assert (result.flagged_pages, result.check_findings) == (0, 1)
+    assert (result.check_pages, result.review_pages) == (1, 1)
+    report = CheckReport.model_validate_json(
+        await storage.get(checks_key(gps, document_id, version_id))
+    )
+    [finding] = report.findings
+    assert (finding.check, finding.page_no, finding.found, finding.expected) == (
+        Check.NUMBERING_GAP,
+        2,
+        "3.",
+        "2.",
+    )
+    job = await job_row(owner, gps, job_id)
+    assert job["status"] == "needs_ocr_review"
+    log = json.loads(job["step_log"])
+    checks = next(entry for entry in log if entry["step"] == "checks")
+    assert checks["flagged_pages"] == [2]
+    assert checks["by_check"] == {"numbering_gap": 1}
+    assert log[-1]["review_pages"] == [2]
+    # The log holds counts and page numbers only, never document text.
+    assert "Bail" not in job["step_log"]
 
 
 async def test_interrupted_extraction_resumes(

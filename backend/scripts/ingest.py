@@ -103,6 +103,11 @@ async def _ingest_one(
                 f"{settings.ocr_confidence_min:.2f} confidence, "
                 f"{extracted.newly_extracted} newly extracted"
             )
+            print(
+                f"{prefix}targeted checks: {extracted.check_findings} findings on "
+                f"{extracted.check_pages} pages; {extracted.review_pages} pages need "
+                "curator sign-off"
+            )
             status = await job_status(reg.job_id)
         print(f"{prefix}job status: {status}")
         return 0
