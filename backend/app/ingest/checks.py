@@ -53,6 +53,7 @@ class Level(enum.StrEnum):
     SUBSECTION = "subsection"
     PARAGRAPH = "paragraph"
     SUBPARAGRAPH = "subparagraph"
+    DECIMAL = "decimal"  # "6.1.", "23.3.1.": each number continues the one above it
 
 
 class Finding(BaseModel):
@@ -218,6 +219,7 @@ class HeadingKind(enum.StrEnum):
     CHAPTER = "chapter"
     SCHEDULE = "schedule"
     SECTION = "section"  # "12. Detention"
+    DECIMAL = "decimal"  # "19.1." or "23.3.1. Title"
     TITLE = "title"  # a heading with no number
 
 
@@ -233,6 +235,7 @@ _KEYWORD_HEADING: Final = re.compile(r"^\s*(PART|CHAPTER)\b\s*(?P<num>[\w-]+)?",
 _SCHEDULE_FIRST: Final = re.compile(r"^\s*(?P<num>[\w-]+)\s+SCHEDULE\b", re.IGNORECASE)
 _SCHEDULE_AFTER: Final = re.compile(r"^\s*SCHEDULE\b\s*(?P<num>[\w-]+)?", re.IGNORECASE)
 _SECTION_HEADING: Final = re.compile(r"^\s*(?P<num>\d{1,3})(?P<suffix>[A-HJ-NP-Z]?)\.(?=\s|$)")
+_DECIMAL_HEADING: Final = re.compile(r"^\s*(?P<num>\d{1,3}(?:\.\d{1,3}){1,3})\.?(?=\s|$)")
 # Starts like a clause number but is not one: digits mixed with letters OCR confuses.
 _BROKEN_NUMBER: Final = re.compile(r"^\s*(?=[\dOoIlSB]*\d)[\dOoIlSB]{1,4}[.,]\s")
 
@@ -267,6 +270,10 @@ def parse_heading(text: str) -> Heading | None:
             if number is None:
                 return None
             return Heading(HeadingKind.SCHEDULE, number, "", stripped)
+    if match := _DECIMAL_HEADING.match(stripped):
+        parts = match["num"].split(".")
+        rest = stripped[match.end() :].strip()
+        return Heading(HeadingKind.DECIMAL, int(parts[-1]), "", rest)
     if match := _SECTION_HEADING.match(stripped):
         rest = stripped[match.end() :].strip()
         return Heading(HeadingKind.SECTION, int(match["num"]), match["suffix"], rest)
@@ -298,9 +305,13 @@ _SECTION_START: Final = re.compile(
 _BRACKET_START: Final = re.compile(r"\[?\((?P<tok>\d{1,3}|[a-z]{1,4})\)\s*")
 # Inside a block a section number counts only when it continues the sequence ("108. Title
 # 109. Title" on a contents page): years and amounts ("in 1992. The") look the same.
+# The number may also end the block: web pages put "2." after the text of paragraph 1.
 _SECTION_INLINE: Final = re.compile(
-    r"(?<=[.\s\]])\[?(?P<num>\d{1,3})(?P<suffix>[A-HJ-NP-Z]?)\.\s*(?=[A-Z(])"
+    r"(?<=[\s\]])\[?(?P<num>\d{1,3})(?P<suffix>[A-HJ-NP-Z]?)\.\s*(?=[A-Z(]|$)"
 )
+# Decimal numbering ("6.1.", "23.3.1."), at the start of a block or anywhere inside it; a
+# decimal number with its trailing dot is not a cross-reference ("paragraph 5.9)").
+_DECIMAL: Final = re.compile(r"(?<![\w.])(?P<num>\d{1,3}(?:\.\d{1,3}){1,3})\.(?=\s|$)")
 _BRACKET_INLINE: Final = re.compile(r"\((?P<tok>\d{1,3}|[a-z]{1,4})\)")
 # Words that make a bracketed number a cross-reference ("clause (1) of this article",
 # "sub-regulations (2), (3) and (4)") rather than the start of a provision.
@@ -475,6 +486,12 @@ def _tokens(full: str, state: _Numbering) -> Iterator[_Token]:
             value = int(match["num"])
             if not state.follows(Level.SECTION, value) or value == 1:
                 continue
+            before = full[: match.start()].rstrip(" [")
+            word = _PREVIOUS_WORD.search(before)
+            if word and word[1] in _REFERENCE_WORDS:
+                # "under regulation 80." / "section 12. The"; a capitalised word is a
+                # contents title ("197. Regulations 198. Independence of Commission").
+                continue
             start = match.start("num")
             end = match.start("suffix") + len(match["suffix"]) + 1
             yield _Token(Level.SECTION, value, match["suffix"], full[start:end], start, end)
@@ -489,13 +506,49 @@ def _block_text(block: Block) -> str:
     return f"{block.marker} {block.text}" if block.marker else block.text
 
 
+def _decimal_findings(
+    page: PageExtraction, index: int, full: str, last: dict[tuple[int, ...], int]
+) -> Iterator[Finding]:
+    """Decimal numbers: each must be the next child of its parent ("6.4." after "6.3.").
+    Inside a block, one that neither continues nor starts its parent's run is skipped as
+    a reference; at the start of a block it always counts."""
+    for match in _DECIMAL.finditer(full):
+        parts = tuple(int(x) for x in match["num"].split("."))
+        parent, child = parts[:-1], parts[-1]
+        previous = last.get(parent)
+        at_start = not full[: match.start()].strip(" [")
+        expected = 1 if previous is None else previous + 1
+        if child != expected and not at_start and child != 1:
+            continue
+        last[parent] = child
+        for key in [k for k in last if len(k) > len(parent) and k[: len(parent)] == parent]:
+            del last[key]  # a new "6.2." closes the children of "6.1."
+        if child == expected or child == 1:
+            continue
+        block = page.blocks[index]
+        shift = len(block.marker) + 1 if block.marker else 0
+        start = match.start() - shift
+        yield Finding(
+            check=Check.NUMBERING_GAP if child > expected else Check.NUMBERING_REPEAT,
+            page_no=page.page_no,
+            block=index,
+            start=start if start >= 0 else None,
+            end=match.end() + 1 - shift if start >= 0 else None,
+            level=Level.DECIMAL,
+            found=f"{match['num']}.",
+            expected=".".join(str(x) for x in (*parent, expected)) + ".",
+        )
+
+
 def check_numbering(pages: Sequence[PageExtraction]) -> list[Finding]:
     findings: list[Finding] = []
     state = _Numbering()
+    decimal: dict[tuple[int, ...], int] = {}
     for page in pages:
         for index, block in enumerate(page.blocks):
             if block.label in _SKIPPED_LABELS:
                 continue
+            findings.extend(_decimal_findings(page, index, _block_text(block), decimal))
             for token in _tokens(_block_text(block), state):
                 run = state.runs[token.level]
                 last = run.last

@@ -324,3 +324,45 @@ def test_report_orders_findings_and_lists_flagged_pages() -> None:
         Check.LOW_CONFIDENCE_NUMBER,
     ]
     assert report.confidence_min == 0.9
+
+
+# ---- decimal numbering (the Attorney-General's Directive) ------------------------------
+
+
+def test_decimal_numbering_follows_its_parent() -> None:
+    pages = [
+        page(
+            1,
+            "1.",
+            "The Office has observed recurring practices. 2.",  # web layout: number trails
+            "Every investigation must be lawful. 3.",
+            "This Directive restates the requirements.",
+            Block(label="list_item", marker="3.1.", text="the 1992 Constitution;"),
+            "3.2. the Criminal Offences Act, 1960 (Act 29); and",
+            "3.3.",
+            "23.3.1. the number of persons arrested;",  # a new parent starts at 1
+            "23.3.2. every detention beyond forty-eight hours (paragraph 5.9).",
+        )
+    ]
+    assert numbering(*pages) == []
+
+
+def test_decimal_gap_and_repeat() -> None:
+    found = numbering(page(1, "1. A", "1.1. B", "1.3. C", "1.3. D", "1.4. E"))
+    assert found == [
+        (Check.NUMBERING_GAP, 1, "1.3.", "1.2."),
+        (Check.NUMBERING_REPEAT, 1, "1.3.", "1.4."),
+    ]
+    [gap, _] = check_numbering([page(1, "1. A", "1.1. B", "1.3. C", "1.3. D", "1.4. E")])
+    assert gap.level is Level.DECIMAL
+
+
+def test_a_section_mentioned_in_a_sentence_is_not_numbering() -> None:
+    assert numbering(page(1, "1. Funds", "2. The fund is kept under regulation 3. It is")) == []
+
+
+def test_decimal_headings_parse() -> None:
+    heading = parse_heading("19.1.")
+    assert heading is not None and (heading.kind, heading.number) == (HeadingKind.DECIMAL, 1)
+    heading = parse_heading("23.3.1. Reports")
+    assert heading is not None and heading.title == "Reports"
